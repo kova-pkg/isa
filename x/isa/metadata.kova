@@ -1,0 +1,512 @@
+//! Generic PC-indexed machine metadata: lookup tables, physical frame layouts,
+//! stack maps, and architecture-neutral unwind records.
+
+package x.isa
+
+import std.collections.{Vec}
+
+pub const NO_UNWIND_OFFSET: u64 = 18446744073709551615
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct PcTableEntry {
+    pub pc_offset: u64,
+    pub metadata_id: u32,
+}
+
+pub struct PcTable {
+    code_size: u64,
+    entries: Vec[PcTableEntry],
+}
+
+impl PcTable {
+    @no_alloc
+    @no_suspend
+    pub fn new() -> PcTable {
+        return PcTable { code_size: NO_UNWIND_OFFSET, entries: Vec[PcTableEntry].new() }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn with_code_size(code_size: u64) -> PcTable {
+        return PcTable { code_size: code_size, entries: Vec[PcTableEntry].new() }
+    }
+
+    pub fn with_capacity(code_size: u64, capacity: i64) -> Result[PcTable, IsaError] {
+        if capacity < 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        let entries = Vec[PcTableEntry].try_with_capacity(capacity) catch {
+            return Err(IsaError.OutOfMemory)
+        }
+        return Ok(PcTable { code_size: code_size, entries: entries })
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn code_size(self) -> u64 {
+        return self.code_size
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.entries.is_empty()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_slice(self) -> []PcTableEntry {
+        return self.entries.as_slice()
+    }
+
+    pub fn push(mut self, pc_offset: u64, metadata_id: u32) -> Result[void, IsaError] {
+        let len = self.entries.len()
+        if len > 0 {
+            let previous = self.entries.index_get(len - 1)
+            if pc_offset <= previous.pc_offset {
+                return Err(IsaError.InvalidMetadata)
+            }
+        }
+        if self.code_size != NO_UNWIND_OFFSET && pc_offset >= self.code_size {
+            return Err(IsaError.InvalidMetadata)
+        }
+        self.entries.try_reserve(1) catch {
+            return Err(IsaError.OutOfMemory)
+        }
+        self.entries.push(PcTableEntry { pc_offset: pc_offset, metadata_id: metadata_id })
+        return Ok(void)
+    }
+
+    pub fn validate(self) -> Result[void, IsaError] {
+        let count = self.entries.len()
+        let mut index: i64 = 0
+        let mut previous: u64 = 0
+        let mut first = true
+        while index < count {
+            let entry = self.entries.index_get(index)
+            if !first && entry.pc_offset <= previous {
+                return Err(IsaError.InvalidMetadata)
+            }
+            if self.code_size != NO_UNWIND_OFFSET && entry.pc_offset >= self.code_size {
+                return Err(IsaError.InvalidMetadata)
+            }
+            previous = entry.pc_offset
+            first = false
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn validate_for_code_size(self, code_size: u64) -> Result[void, IsaError] {
+        let count = self.entries.len()
+        let mut index: i64 = 0
+        let mut previous: u64 = 0
+        let mut first = true
+        while index < count {
+            let entry = self.entries.index_get(index)
+            if !first && entry.pc_offset <= previous {
+                return Err(IsaError.InvalidMetadata)
+            }
+            if entry.pc_offset >= code_size {
+                return Err(IsaError.InvalidMetadata)
+            }
+            previous = entry.pc_offset
+            first = false
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn lookup_exact(self, pc_offset: u64) -> Option[PcTableEntry] {
+        let entries = self.entries.as_slice()
+        let mut low: i64 = 0
+        let mut high = entries.len() - 1
+        while low <= high {
+            let middle = low + (high - low) / 2
+            let entry = entries[middle]
+            if entry.pc_offset == pc_offset {
+                return Some(entry)
+            }
+            if entry.pc_offset < pc_offset {
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+        return None
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn lookup_floor(self, pc_offset: u64) -> Option[PcTableEntry] {
+        let entries = self.entries.as_slice()
+        let mut low: i64 = 0
+        let mut high = entries.len() - 1
+        let mut found: Option[PcTableEntry] = None
+        while low <= high {
+            let middle = low + (high - low) / 2
+            let entry = entries[middle]
+            if entry.pc_offset <= pc_offset {
+                found = Some(entry)
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+        return found
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn metadata_at(self, pc_offset: u64) -> Option[u32] {
+        let Some(entry) = self.lookup_floor(pc_offset) else { return None }
+        return Some(entry.metadata_id)
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct FrameLayout {
+    pub frame_size: u64,
+    pub alignment: u64,
+    pub local_area_offset: u64,
+    pub local_area_size: u64,
+    pub spill_area_offset: u64,
+    pub spill_area_size: u64,
+    pub saved_fp: bool,
+    pub saved_lr: bool,
+}
+
+impl FrameLayout {
+    pub fn new(frame_size: u64, alignment: u64) -> Result[FrameLayout, IsaError] {
+        let layout = FrameLayout {
+            frame_size: frame_size,
+            alignment: alignment,
+            local_area_offset: 0,
+            local_area_size: 0,
+            spill_area_offset: 0,
+            spill_area_size: 0,
+            saved_fp: false,
+            saved_lr: false,
+        }
+        layout.validate()?
+        return Ok(layout)
+    }
+
+    pub fn with_areas(
+        frame_size: u64,
+        alignment: u64,
+        local_area_offset: u64,
+        local_area_size: u64,
+        spill_area_offset: u64,
+        spill_area_size: u64,
+    ) -> Result[FrameLayout, IsaError] {
+        let layout = FrameLayout {
+            frame_size: frame_size,
+            alignment: alignment,
+            local_area_offset: local_area_offset,
+            local_area_size: local_area_size,
+            spill_area_offset: spill_area_offset,
+            spill_area_size: spill_area_size,
+            saved_fp: false,
+            saved_lr: false,
+        }
+        layout.validate()?
+        return Ok(layout)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn local_end(self) -> u64 {
+        return self.local_area_offset + self.local_area_size
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn spill_end(self) -> u64 {
+        return self.spill_area_offset + self.spill_area_size
+    }
+
+    pub fn validate(self) -> Result[void, IsaError] {
+        if self.alignment == 0 || (self.alignment & (self.alignment - 1)) != 0 {
+            return Err(IsaError.InvalidAlignment)
+        }
+        if (self.frame_size % self.alignment) != 0 {
+            return Err(IsaError.InvalidAlignment)
+        }
+        if self.local_area_size > MAX_U64 - self.local_area_offset {
+            return Err(IsaError.InvalidMetadata)
+        }
+        if self.spill_area_size > MAX_U64 - self.spill_area_offset {
+            return Err(IsaError.InvalidMetadata)
+        }
+        let local_end = self.local_area_offset + self.local_area_size
+        let spill_end = self.spill_area_offset + self.spill_area_size
+        if local_end > self.frame_size || spill_end > self.frame_size {
+            return Err(IsaError.InvalidMetadata)
+        }
+        if self.local_area_size > 0 && self.spill_area_size > 0 {
+            if local_end > self.spill_area_offset && spill_end > self.local_area_offset {
+                return Err(IsaError.InvalidMetadata)
+            }
+        }
+        return Ok(void)
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum MachineLocation {
+    Register(u32),
+    FrameSlot(u32),
+    StackSlot(u32),
+    Constant(u64),
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct StackMapEntry {
+    pub slot: u32,
+    pub location: MachineLocation,
+}
+
+pub struct StackMap {
+    pc_offset: u64,
+    frame_layout_id: u32,
+    entries: Vec[StackMapEntry],
+}
+
+impl StackMap {
+    @no_alloc
+    @no_suspend
+    pub fn new(pc_offset: u64, frame_layout_id: u32) -> StackMap {
+        return StackMap {
+            pc_offset: pc_offset,
+            frame_layout_id: frame_layout_id,
+            entries: Vec[StackMapEntry].new(),
+        }
+    }
+
+    pub fn with_capacity(pc_offset: u64, frame_layout_id: u32, capacity: i64) -> Result[StackMap, IsaError] {
+        if capacity < 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        let entries = Vec[StackMapEntry].try_with_capacity(capacity) catch {
+            return Err(IsaError.OutOfMemory)
+        }
+        return Ok(StackMap {
+            pc_offset: pc_offset,
+            frame_layout_id: frame_layout_id,
+            entries: entries,
+        })
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn pc_offset(self) -> u64 {
+        return self.pc_offset
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn frame_layout_id(self) -> u32 {
+        return self.frame_layout_id
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.entries.is_empty()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_slice(self) -> []StackMapEntry {
+        return self.entries.as_slice()
+    }
+
+    @no_alloc
+    @no_suspend
+    fn valid_location(location: MachineLocation) -> bool {
+        return match location {
+            MachineLocation.Register(register) => register < 256,
+            _ => true,
+        }
+    }
+
+    pub fn push(mut self, slot: u32, location: MachineLocation) -> Result[void, IsaError] {
+        if !StackMap.valid_location(location) {
+            return Err(IsaError.InvalidMetadata)
+        }
+        let len = self.entries.len()
+        if len > 0 {
+            let previous = self.entries.index_get(len - 1)
+            if slot <= previous.slot {
+                return Err(IsaError.InvalidMetadata)
+            }
+        }
+        self.entries.try_reserve(1) catch {
+            return Err(IsaError.OutOfMemory)
+        }
+        self.entries.push(StackMapEntry { slot: slot, location: location })
+        return Ok(void)
+    }
+
+    pub fn validate(self) -> Result[void, IsaError] {
+        let count = self.entries.len()
+        let mut index: i64 = 0
+        let mut previous: u32 = 0
+        let mut first = true
+        while index < count {
+            let entry = self.entries.index_get(index)
+            if !StackMap.valid_location(entry.location) {
+                return Err(IsaError.InvalidMetadata)
+            }
+            if !first && entry.slot <= previous {
+                return Err(IsaError.InvalidMetadata)
+            }
+            previous = entry.slot
+            first = false
+            index += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn validate_for_code_size(self, code_size: u64) -> Result[void, IsaError] {
+        if self.pc_offset >= code_size {
+            return Err(IsaError.InvalidMetadata)
+        }
+        return self.validate()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn lookup(self, slot: u32) -> Option[MachineLocation] {
+        let entries = self.entries.as_slice()
+        let mut low: i64 = 0
+        let mut high = entries.len() - 1
+        while low <= high {
+            let middle = low + (high - low) / 2
+            let entry = entries[middle]
+            if entry.slot == slot {
+                return Some(entry.location)
+            }
+            if entry.slot < slot {
+                low = middle + 1
+            } else {
+                high = middle - 1
+            }
+        }
+        return None
+    }
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub struct UnwindRecord {
+    pub pc_begin: u64,
+    pub pc_end: u64,
+    pub cfa_offset: u64,
+    pub saved_fp_offset: u64,
+    pub saved_lr_offset: u64,
+}
+
+impl UnwindRecord {
+    pub fn new(pc_begin: u64, pc_end: u64) -> Result[UnwindRecord, IsaError] {
+        return UnwindRecord.with_offsets(pc_begin, pc_end, 0, NO_UNWIND_OFFSET, NO_UNWIND_OFFSET)
+    }
+
+    pub fn with_offsets(
+        pc_begin: u64,
+        pc_end: u64,
+        cfa_offset: u64,
+        saved_fp_offset: u64,
+        saved_lr_offset: u64,
+    ) -> Result[UnwindRecord, IsaError] {
+        let record = UnwindRecord {
+            pc_begin: pc_begin,
+            pc_end: pc_end,
+            cfa_offset: cfa_offset,
+            saved_fp_offset: saved_fp_offset,
+            saved_lr_offset: saved_lr_offset,
+        }
+        record.validate()?
+        return Ok(record)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn valid_saved_offset(offset: u64, cfa_offset: u64) -> bool {
+        if offset == NO_UNWIND_OFFSET {
+            return true
+        }
+        return offset < cfa_offset && (offset % 8) == 0
+    }
+
+    pub fn validate(self) -> Result[void, IsaError] {
+        if self.pc_begin >= self.pc_end {
+            return Err(IsaError.InvalidMetadata)
+        }
+        if (self.cfa_offset % 8) != 0 {
+            return Err(IsaError.InvalidAlignment)
+        }
+        if !UnwindRecord.valid_saved_offset(self.saved_fp_offset, self.cfa_offset) {
+            return Err(IsaError.InvalidMetadata)
+        }
+        if !UnwindRecord.valid_saved_offset(self.saved_lr_offset, self.cfa_offset) {
+            return Err(IsaError.InvalidMetadata)
+        }
+        if self.saved_fp_offset != NO_UNWIND_OFFSET &&
+            self.saved_lr_offset != NO_UNWIND_OFFSET &&
+            self.saved_fp_offset == self.saved_lr_offset {
+            return Err(IsaError.InvalidMetadata)
+        }
+        return Ok(void)
+    }
+
+    pub fn validate_for_code_size(self, code_size: u64) -> Result[void, IsaError] {
+        self.validate()?
+        if self.pc_end > code_size {
+            return Err(IsaError.InvalidMetadata)
+        }
+        return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn contains(self, pc: u64) -> bool {
+        return pc >= self.pc_begin && pc < self.pc_end
+    }
+
+    pub fn validate_sequence(records: []UnwindRecord) -> Result[void, IsaError] {
+        let count = records.len()
+        let mut index: i64 = 0
+        let mut previous_end: u64 = 0
+        let mut first = true
+        while index < count {
+            let record = records[index]
+            record.validate()?
+            if !first && record.pc_begin < previous_end {
+                return Err(IsaError.InvalidMetadata)
+            }
+            previous_end = record.pc_end
+            first = false
+            index += 1
+        }
+        return Ok(void)
+    }
+}
+
+pub fn validate_unwind_records(records: []UnwindRecord) -> Result[void, IsaError] {
+    return UnwindRecord.validate_sequence(records)
+}

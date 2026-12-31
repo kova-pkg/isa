@@ -882,4 +882,62 @@ impl X64Emitter {
     pub fn int3(mut self) -> Result[void, IsaError] {
         return self.emit_u8(0xcc)
     }
+
+    fn sse_rr(
+        mut self,
+        prefix: u8,
+        opcode: u8,
+        dst: Xmm,
+        src: Xmm,
+    ) -> Result[void, IsaError] {
+        checked_xmm(dst)?
+        checked_xmm(src)?
+        if prefix != 0 {
+            self.emit_u8(prefix)?
+        }
+        self.emit_rex(false, dst.raw, 0, src.raw, false)?
+        self.emit_u8(0x0f)?
+        self.emit_u8(opcode)?
+        return self.emit_modrm(3, dst.raw & 7, src.raw & 7)
+    }
+
+    pub fn addsd(mut self, dst: Xmm, src: Xmm) -> Result[void, IsaError] {
+        return self.sse_rr(0xf2, 0x58, dst, src)
+    }
+
+    pub fn subsd(mut self, dst: Xmm, src: Xmm) -> Result[void, IsaError] {
+        return self.sse_rr(0xf2, 0x5c, dst, src)
+    }
+
+    pub fn mulsd(mut self, dst: Xmm, src: Xmm) -> Result[void, IsaError] {
+        return self.sse_rr(0xf2, 0x59, dst, src)
+    }
+
+    pub fn divsd(mut self, dst: Xmm, src: Xmm) -> Result[void, IsaError] {
+        return self.sse_rr(0xf2, 0x5e, dst, src)
+    }
+
+    pub fn ucomisd(mut self, lhs: Xmm, rhs: Xmm) -> Result[void, IsaError] {
+        return self.sse_rr(0x66, 0x2e, lhs, rhs)
+    }
+
+    pub fn cvtsi2sd[R: X64Gpr](mut self, dst: Xmm, src: R) -> Result[void, IsaError] {
+        checked_xmm(dst)?
+        checked_x64_gpr(src)?
+        self.emit_u8(0xf2)?
+        self.emit_rex(src.x64_is_64bit(), dst.raw, 0, src.x64_raw(), false)?
+        self.emit_u8(0x0f)?
+        self.emit_u8(0x2a)?
+        return self.emit_modrm(3, dst.raw & 7, src.x64_raw() & 7)
+    }
+
+    pub fn cvttsd2si[R: X64Gpr](mut self, dst: R, src: Xmm) -> Result[void, IsaError] {
+        checked_x64_gpr(dst)?
+        checked_xmm(src)?
+        self.emit_u8(0xf2)?
+        self.emit_rex(dst.x64_is_64bit(), dst.x64_raw(), 0, src.raw, false)?
+        self.emit_u8(0x0f)?
+        self.emit_u8(0x2c)?
+        return self.emit_modrm(3, dst.x64_raw() & 7, src.raw & 7)
+    }
 }

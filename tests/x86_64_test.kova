@@ -4,7 +4,8 @@ package tests.x86_64
 
 import x.isa.{
     EAX, EBX, ECX, Gpr32, Gpr64, IsaError, Mem, R10, RAX, RBP, RBX, RCX, RDI,
-    RDX, R11, R12, R13, R8, R9, RSI, RSP, X64Cond, X64Emitter,
+    RDX, R11, R12, R13, R8, R9, RSI, RSP, X64Cond, X64Emitter, XMM0, XMM1,
+    XMM10, XMM11, XMM2, XMM3, XMM4, XMM5, XMM8, XMM9, Xmm,
 }
 
 fn assert_bytes_at(actual: []u8, offset: i64, expected: []u8) -> void {
@@ -255,5 +256,52 @@ fn test_x64_validation() -> void {
     match emitter.finish() {
         Ok(_) => assert_msg(false, "unresolved branch label"),
         Err(err) => assert(err == IsaError.UnresolvedLabel),
+    }
+}
+
+@test("x86_64 SSE2 scalar encodings match golden bytes")
+fn test_x64_sse2_golden() -> void {
+    let mut emitter = X64Emitter.with_capacity(256) catch {
+        assert_msg(false, "emitter allocation")
+        return
+    }
+    assert(emitter.addsd(XMM0, XMM1).is_ok())
+    assert(emitter.subsd(XMM3, XMM2).is_ok())
+    assert(emitter.mulsd(XMM8, XMM9).is_ok())
+    assert(emitter.divsd(XMM10, XMM11).is_ok())
+    assert(emitter.ucomisd(XMM4, XMM5).is_ok())
+    assert(emitter.cvtsi2sd(XMM0, RAX).is_ok())
+    assert(emitter.cvtsi2sd(XMM10, ECX).is_ok())
+    assert(emitter.cvttsd2si(EAX, XMM1).is_ok())
+    assert(emitter.cvttsd2si(RAX, XMM3).is_ok())
+    assert(emitter.cvttsd2si(R8, XMM9).is_ok())
+    let image = emitter.finish() catch {
+        assert_msg(false, "finish")
+        return
+    }
+    let bytes = image.bytes()
+    assert_bytes_at(bytes, 0, [0xf2, 0x0f, 0x58, 0xc1])
+    assert_bytes_at(bytes, 4, [0xf2, 0x0f, 0x5c, 0xda])
+    assert_bytes_at(bytes, 8, [0xf2, 0x45, 0x0f, 0x59, 0xc1])
+    assert_bytes_at(bytes, 13, [0xf2, 0x45, 0x0f, 0x5e, 0xd3])
+    assert_bytes_at(bytes, 18, [0x66, 0x0f, 0x2e, 0xe5])
+    assert_bytes_at(bytes, 22, [0xf2, 0x48, 0x0f, 0x2a, 0xc0])
+    assert_bytes_at(bytes, 27, [0xf2, 0x44, 0x0f, 0x2a, 0xd1])
+    assert_bytes_at(bytes, 32, [0xf2, 0x0f, 0x2c, 0xc1])
+    assert_bytes_at(bytes, 36, [0xf2, 0x48, 0x0f, 0x2c, 0xc3])
+    assert_bytes_at(bytes, 41, [0xf2, 0x4d, 0x0f, 0x2c, 0xc1])
+
+    let mut bad = X64Emitter.new()
+    match bad.addsd(Xmm { raw: 16 }, XMM0) {
+        Ok(_) => assert_msg(false, "invalid xmm destination"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match bad.cvtsi2sd(Xmm { raw: 16 }, RAX) {
+        Ok(_) => assert_msg(false, "invalid xmm destination"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match bad.cvttsd2si(Gpr64 { raw: 16 }, XMM0) {
+        Ok(_) => assert_msg(false, "invalid gpr destination"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
     }
 }

@@ -1,0 +1,579 @@
+//! Executable memory lifecycle and live native AArch64 execution tests.
+
+package tests.exec_mem
+
+import x.isa.{
+    A64Emitter, CodeBuffer, CodeImage, Cond, ExecEntry, ExecSlab, IsaError,
+    MAX_SLAB_CAPACITY, RetireOutcome, SP, X0, X1, X2, X3, X4, X9, X29, X30,
+}
+
+fn emit_add_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = A64Emitter.with_capacity(256)?
+    emitter.add(X0, X0, X1)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+fn emit_fib_image() -> Result[CodeImage, IsaError] {
+    // Iterative fib(n: x0) -> x0:
+    //   if n <= 1 return n
+    //   a (x1) = 0, b (x2) = 1, i (x3) = 2
+    // loop:
+    //   next (x4) = a + b
+    //   a = b
+    //   b = next
+    //   i = i + 1
+    //   if i <= n goto loop
+    //   return b
+    let mut emitter = A64Emitter.with_capacity(512)?
+    let loop_label = emitter.new_label()
+    let base_case = emitter.new_label()
+
+    emitter.cmp_imm(X0, 1)?
+    emitter.b_cond(Cond.Le, base_case)?
+
+    emitter.movz(X1, 0, 0)?
+    emitter.movz(X2, 1, 0)?
+    emitter.movz(X3, 2, 0)?
+
+    emitter.bind_label(loop_label)?
+    emitter.add(X4, X1, X2)?
+    emitter.add_imm(X1, X2, 0)?
+    emitter.add_imm(X2, X4, 0)?
+    emitter.add_imm(X3, X3, 1)?
+    emitter.cmp(X3, X0)?
+    emitter.b_cond(Cond.Le, loop_label)?
+
+    emitter.add_imm(X0, X2, 0)?
+    emitter.ret()?
+
+    emitter.bind_label(base_case)?
+    emitter.ret()?
+
+    return emitter.finish()
+}
+
+fn emit_local_bl_helper_image() -> Result[CodeImage, IsaError] {
+    // entry(x0):
+    //   stp x29, x30, [sp, #-16]!
+    //   mov x29, sp
+    //   bl  helper
+    //   add x0, x0, #1
+    //   ldp x29, x30, [sp], #16
+    //   ret
+    // helper(x0):
+    //   mov x1, #3
+    //   mul x0, x0, x1
+    //   ret
+    let mut emitter = A64Emitter.with_capacity(512)?
+    let helper = emitter.new_label()
+
+    emitter.stp_pre(X29, X30, SP, -16)?
+    emitter.add_imm(X29, SP, 0)?
+    emitter.bl(helper)?
+    emitter.add_imm(X0, X0, 1)?
+    emitter.ldp_post(X29, X30, SP, 16)?
+    emitter.ret()?
+
+    emitter.bind_label(helper)?
+    emitter.movz(X1, 3, 0)?
+    emitter.mul(X0, X0, X1)?
+    emitter.ret()?
+
+    return emitter.finish()
+}
+
+fn emit_double_image() -> Result[CodeImage, IsaError] {
+    let mut emitter = A64Emitter.with_capacity(256)?
+    emitter.lsl_imm(X0, X0, 1)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+fn emit_indirect_call_image(target_addr: u64) -> Result[CodeImage, IsaError] {
+    // caller(x0):
+    //   stp x29, x30, [sp, #-16]!
+    //   add x0, x0, #5
+    //   movz/movk x9, target_addr
+    //   blr x9
+    //   ldp x29, x30, [sp], #16
+    //   ret
+    let mut emitter = A64Emitter.with_capacity(512)?
+    emitter.stp_pre(X29, X30, SP, -16)?
+    emitter.add_imm(X0, X0, 5)?
+    emitter.mov_imm64(X9, builtin.bitcast[i64](target_addr))?
+    emitter.blr(X9)?
+    emitter.ldp_post(X29, X30, SP, 16)?
+    emitter.ret()?
+    return emitter.finish()
+}
+
+fn is_permission_denied(result: IsaError) -> bool {
+    return match result {
+        IsaError.PermissionDenied => true,
+        _ => false,
+    }
+}
+
+fn is_buffer_limit(result: IsaError) -> bool {
+    return match result {
+        IsaError.BufferLimit => true,
+        _ => false,
+    }
+}
+
+fn is_invalid_operand(result: IsaError) -> bool {
+    return match result {
+        IsaError.InvalidOperand => true,
+        _ => false,
+    }
+}
+
+fn is_invalid_label(result: IsaError) -> bool {
+    return match result {
+        IsaError.InvalidLabel => true,
+        _ => false,
+    }
+}
+
+fn is_unresolved_label(result: IsaError) -> bool {
+    return match result {
+        IsaError.UnresolvedLabel => true,
+        _ => false,
+    }
+}
+
+fn assert_retire_deferred(outcome: RetireOutcome) -> void {
+    match outcome {
+        RetireOutcome.Deferred => {},
+        RetireOutcome.Reclaimed => assert_msg(false, "expected Deferred retirement"),
+    }
+}
+
+fn assert_retire_reclaimed(outcome: RetireOutcome) -> void {
+    match outcome {
+        RetireOutcome.Reclaimed => {},
+        RetireOutcome.Deferred => assert_msg(false, "expected Reclaimed retirement"),
+    }
+}
+
+fn make_detached_add_entry() -> Result[ExecEntry, IsaError] {
+    let mut slab = ExecSlab.with_default_capacity()?
+    let image = emit_add_image()?
+    let published = slab.publish(image)?
+    return slab.acquire(published)
+}
+
+@test("ExecSlab executes live AArch64 add(a, b) on macOS ARM64")
+fn test_exec_slab_live_add() -> void {
+    let mut slab = ExecSlab.with_default_capacity() catch {
+        assert_msg(false, "ExecSlab.with_default_capacity failed")
+        return
+    }
+    assert(!slab.is_poisoned())
+    assert(slab.base_address() != 0)
+    assert(slab.page_size() >= 4096)
+    assert(slab.capacity() >= 65536)
+
+    let image = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    let published = slab.publish(image) catch {
+        assert_msg(false, "publish add failed")
+        return
+    }
+    assert_eq(slab.published_count(), 1)
+    assert_eq(published.len(), 8)
+    assert_eq(published.slab_id(), slab.slab_id())
+
+    let entry = slab.acquire(published) catch {
+        assert_msg(false, "acquire add failed")
+        return
+    }
+    assert_eq(entry.call2_i64(17, 25), 42)
+    assert_eq(entry.call2_i64(-100, 35), -65)
+    assert_eq(entry.call2_i64(0, 0), 0)
+    assert_eq(entry.call2_i64(1000000, 234567), 1234567)
+}
+
+@test("ExecSlab executes live AArch64 fib(n) loop with backward branch fixup")
+fn test_exec_slab_live_fib_loop() -> void {
+    let mut slab = ExecSlab.with_default_capacity() catch {
+        assert_msg(false, "ExecSlab allocation failed")
+        return
+    }
+    let image = emit_fib_image() catch {
+        assert_msg(false, "emit fib failed")
+        return
+    }
+    let published = slab.publish(image) catch {
+        assert_msg(false, "publish fib failed")
+        return
+    }
+    let entry = slab.acquire(published) catch {
+        assert_msg(false, "acquire fib failed")
+        return
+    }
+    assert_eq(entry.call1_i64(0), 0)
+    assert_eq(entry.call1_i64(1), 1)
+    assert_eq(entry.call1_i64(2), 1)
+    assert_eq(entry.call1_i64(5), 5)
+    assert_eq(entry.call1_i64(10), 55)
+    assert_eq(entry.call1_i64(20), 6765)
+}
+
+@test("ExecSlab executes live AArch64 bl helper and cross-publication blr")
+fn test_exec_slab_live_calls() -> void {
+    let mut slab = ExecSlab.with_default_capacity() catch {
+        assert_msg(false, "ExecSlab allocation failed")
+        return
+    }
+    let bl_img = emit_local_bl_helper_image() catch {
+        assert_msg(false, "emit bl helper failed")
+        return
+    }
+    let pub_bl = slab.publish(bl_img) catch {
+        assert_msg(false, "publish bl helper failed")
+        return
+    }
+    let bl_entry = slab.acquire(pub_bl) catch {
+        assert_msg(false, "acquire bl helper failed")
+        return
+    }
+    assert_eq(bl_entry.call1_i64(0), 1)
+    assert_eq(bl_entry.call1_i64(7), 22)
+    assert_eq(bl_entry.call1_i64(13), 40)
+
+    let dbl_img = emit_double_image() catch {
+        assert_msg(false, "emit double failed")
+        return
+    }
+    let pub_double = slab.publish(dbl_img) catch {
+        assert_msg(false, "publish double failed")
+        return
+    }
+    let caller_img = emit_indirect_call_image(pub_double.address()) catch {
+        assert_msg(false, "emit indirect caller failed")
+        return
+    }
+    let pub_caller = slab.publish(caller_img) catch {
+        assert_msg(false, "publish indirect caller failed")
+        return
+    }
+    let caller_entry = slab.acquire(pub_caller) catch {
+        assert_msg(false, "acquire indirect caller failed")
+        return
+    }
+    assert_eq(caller_entry.call1_i64(16), 42)
+    assert_eq(caller_entry.call1_i64(0), 10)
+    assert_eq(caller_entry.call1_i64(-5), 0)
+}
+
+@test("ExecSlab rejects nested write scopes and restores exclusion on drop")
+fn test_exec_slab_nested_write_guard_rejected() -> void {
+    let mut slab1 = ExecSlab.with_default_capacity() catch {
+        assert_msg(false, "slab1 allocation failed")
+        return
+    }
+    let slab2 = ExecSlab.with_default_capacity() catch {
+        assert_msg(false, "slab2 allocation failed")
+        return
+    }
+    let add_img = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    let add_img2 = emit_add_image() catch {
+        assert_msg(false, "emit add 2 failed")
+        return
+    }
+    let before_used = slab1.used_bytes()
+    {
+        let guard = slab1.begin_write() catch {
+            assert_msg(false, "outer begin_write failed")
+            return
+        }
+        assert(guard.is_active())
+        assert_eq(guard.slab_id(), slab1.slab_id())
+        assert(guard.owner_thread() != 0)
+
+        match slab1.begin_write() {
+            Ok(_) => assert_msg(false, "nested begin_write on same slab must fail"),
+            Err(err) => assert(is_permission_denied(err)),
+        }
+        match slab2.begin_write() {
+            Ok(_) => assert_msg(false, "nested begin_write on same thread must fail"),
+            Err(err) => assert(is_permission_denied(err)),
+        }
+        match slab1.publish(add_img) {
+            Ok(_) => assert_msg(false, "publish inside active WriteGuard must fail"),
+            Err(err) => assert(is_permission_denied(err)),
+        }
+        assert_eq(slab1.used_bytes(), before_used)
+    }
+
+    // After guard drop, write authority and publication work again.
+    let published = slab1.publish(add_img2) catch {
+        assert_msg(false, "publish after guard drop failed")
+        return
+    }
+    let entry = slab1.acquire(published) catch {
+        assert_msg(false, "acquire after guard drop failed")
+        return
+    }
+    assert_eq(entry.call2_i64(20, 22), 42)
+}
+
+@test("ExecSlab enforces bounded capacity and rejects invalid sizes")
+fn test_exec_slab_capacity_and_bounds() -> void {
+    match ExecSlab.new(0) {
+        Ok(_) => assert_msg(false, "capacity 0 must fail"),
+        Err(err) => assert(is_invalid_operand(err)),
+    }
+    match ExecSlab.new(-16) {
+        Ok(_) => assert_msg(false, "negative capacity must fail"),
+        Err(err) => assert(is_invalid_operand(err)),
+    }
+    match ExecSlab.new(MAX_SLAB_CAPACITY + 1) {
+        Ok(_) => assert_msg(false, "oversized capacity must fail"),
+        Err(err) => assert(is_buffer_limit(err)),
+    }
+
+    let mut one_page = ExecSlab.new(1) catch {
+        assert_msg(false, "one-page slab allocation failed")
+        return
+    }
+    assert_eq(one_page.capacity(), one_page.page_size())
+    assert_eq(one_page.used_bytes(), 0)
+    assert_eq(one_page.available_bytes(), one_page.page_size())
+
+    let add_img = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    let _published = one_page.publish(add_img) catch {
+        assert_msg(false, "publish into one-page slab failed")
+        return
+    }
+    assert_eq(one_page.used_bytes(), one_page.page_size())
+    assert_eq(one_page.available_bytes(), 0)
+
+    match one_page.reserve(4) {
+        Ok(_) => assert_msg(false, "reserve beyond capacity must fail"),
+        Err(err) => assert(is_buffer_limit(err)),
+    }
+}
+
+@test("ExecSlab defers retirement while pinned and bumps generation on reuse")
+fn test_exec_slab_deferred_retirement() -> void {
+    let mut slab = ExecSlab.new(1) catch {
+        assert_msg(false, "one-page slab allocation failed")
+        return
+    }
+    let add_img = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    let pub1 = slab.publish(add_img) catch {
+        assert_msg(false, "publish 1 failed")
+        return
+    }
+    let gen1 = pub1.generation()
+    assert(gen1 != 0)
+
+    {
+        let entry1 = slab.acquire(pub1) catch {
+            assert_msg(false, "acquire entry1 failed")
+            return
+        }
+        {
+            let entry2 = slab.acquire(pub1) catch {
+                assert_msg(false, "acquire entry2 failed")
+                return
+            }
+            let outcome = slab.retire(pub1) catch {
+                assert_msg(false, "retire failed")
+                return
+            }
+            assert_retire_deferred(outcome)
+            assert_eq(slab.published_count(), 0)
+            // Retired publications cannot yield new entries.
+            match slab.acquire(pub1) {
+                Ok(_) => assert_msg(false, "acquire after retire must fail"),
+                Err(err) => assert(is_permission_denied(err)),
+            }
+            // Existing pins stay valid and executable.
+            assert_eq(entry1.call2_i64(20, 22), 42)
+            assert_eq(entry2.call2_i64(10, 32), 42)
+            assert_eq(slab.available_bytes(), 0)
+        }
+        // Still pinned by entry1; must not be reclaimed yet.
+        assert_eq(slab.available_bytes(), 0)
+        assert_eq(entry1.call2_i64(1, 41), 42)
+    }
+
+    // Last pin dropped: slot is reclaimed and reusable.
+    assert_eq(slab.used_bytes(), 0)
+    assert_eq(slab.available_bytes(), slab.capacity())
+
+    let fib_img = emit_fib_image() catch {
+        assert_msg(false, "emit fib failed")
+        return
+    }
+    let pub2 = slab.publish(fib_img) catch {
+        assert_msg(false, "re-publish into reclaimed page failed")
+        return
+    }
+    assert(pub2.generation() != gen1)
+    match slab.acquire(pub1) {
+        Ok(_) => assert_msg(false, "stale handle must fail after reuse"),
+        Err(err) => assert(is_invalid_operand(err)),
+    }
+    let entry_fib = slab.acquire(pub2) catch {
+        assert_msg(false, "acquire pub2 failed")
+        return
+    }
+    assert_eq(entry_fib.call1_i64(10), 55)
+    let _ = entry_fib
+}
+
+@test("ExecSlab reclaims unpinned slot immediately on retire")
+fn test_exec_slab_immediate_retirement() -> void {
+    let mut slab = ExecSlab.new(1) catch {
+        assert_msg(false, "one-page slab allocation failed")
+        return
+    }
+    let add_img = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    let pub1 = slab.publish(add_img) catch {
+        assert_msg(false, "publish failed")
+        return
+    }
+    let outcome = slab.retire(pub1) catch {
+        assert_msg(false, "retire failed")
+        return
+    }
+    assert_retire_reclaimed(outcome)
+    assert_eq(slab.used_bytes(), 0)
+    assert_eq(slab.available_bytes(), slab.capacity())
+}
+
+@test("ExecSlab keeps executable mapping alive while ExecEntry outlives slab")
+fn test_exec_slab_drop_while_entry_pinned() -> void {
+    let entry = make_detached_add_entry() catch {
+        assert_msg(false, "make_detached_add_entry failed")
+        return
+    }
+    assert_eq(entry.call2_i64(19, 23), 42)
+    assert_eq(entry.call2_i64(-7, 49), 42)
+}
+
+@test("ExecSlab validates reservations and relocatable images")
+fn test_exec_slab_reservation_validation() -> void {
+    let mut slab = ExecSlab.with_default_capacity() catch {
+        assert_msg(false, "slab allocation failed")
+        return
+    }
+    let res = slab.reserve(16) catch {
+        assert_msg(false, "reserve failed")
+        return
+    }
+    assert_eq(slab.used_bytes(), slab.page_size())
+    assert(slab.cancel_reservation(res).is_ok())
+    assert_eq(slab.used_bytes(), 0)
+
+    match slab.cancel_reservation(res) {
+        Ok(_) => assert_msg(false, "double cancel must fail"),
+        Err(err) => assert(is_invalid_label(err)),
+    }
+
+    let res2 = slab.reserve(16) catch {
+        assert_msg(false, "reserve 2 failed")
+        return
+    }
+    let add_img = emit_add_image() catch {
+        assert_msg(false, "emit add failed")
+        return
+    }
+    match slab.publish_reserved(res2, add_img) {
+        Ok(_) => assert_msg(false, "length mismatch must fail"),
+        Err(err) => assert(is_invalid_operand(err)),
+    }
+    assert_eq(slab.used_bytes(), 0)
+
+    let mut emitter = A64Emitter.with_capacity(64) catch {
+        assert_msg(false, "emitter failed")
+        return
+    }
+    let target = emitter.new_label()
+    assert(emitter.b(target).is_ok())
+    assert(emitter.bind_label(target).is_ok())
+    let reloc = emitter.finish_relocatable() catch {
+        assert_msg(false, "finish_relocatable failed")
+        return
+    }
+    match slab.publish(reloc) {
+        Ok(_) => assert_msg(false, "relocatable image must be rejected"),
+        Err(err) => assert(is_unresolved_label(err)),
+    }
+    assert_eq(slab.used_bytes(), 0)
+    assert_eq(slab.published_count(), 0)
+}
+
+@test("ExecSlab executes live AArch64 adr literal load and publish_buffer")
+fn test_exec_slab_publish_buffer_and_adr() -> void {
+    let mut slab = ExecSlab.with_default_capacity() catch {
+        assert_msg(false, "slab allocation failed")
+        return
+    }
+    // Load the address of an embedded i64 constant (42) via ADR and return it:
+    //   adr x0, const_slot
+    //   ldr x0, [x0, #0]
+    //   ret
+    // const_slot:
+    //   .quad 42
+    let mut emitter = A64Emitter.with_capacity(128) catch {
+        assert_msg(false, "emitter allocation failed")
+        return
+    }
+    let const_label = emitter.new_label()
+    assert(emitter.adr(X0, const_label).is_ok())
+    assert(emitter.ldr(X0, X0, 0).is_ok())
+    assert(emitter.ret().is_ok())
+    assert(emitter.bind_label(const_label).is_ok())
+    assert(emitter.emit_word(42).is_ok())
+    assert(emitter.emit_word(0).is_ok())
+
+    let pub_const = slab.publish(emitter.finish() catch {
+        assert_msg(false, "adr finish failed")
+        return
+    }) catch {
+        assert_msg(false, "publish adr failed")
+        return
+    }
+    let entry_adr = slab.acquire(pub_const) catch {
+        assert_msg(false, "acquire adr failed")
+        return
+    }
+    assert_eq(entry_adr.call1_i64(0), 42)
+
+    // Exercise publish_buffer directly with raw AArch64 `sub x0, x0, x1; ret`.
+    let mut buf = CodeBuffer.with_capacity(64) catch {
+        assert_msg(false, "CodeBuffer allocation failed")
+        return
+    }
+    assert(buf.emit_u32_le(0xcb010000).is_ok()) // sub x0, x0, x1
+    assert(buf.emit_u32_le(0xd65f03c0).is_ok()) // ret
+    let pub_buf = slab.publish_buffer(buf) catch {
+        assert_msg(false, "publish_buffer failed")
+        return
+    }
+    let entry_buf = slab.acquire(pub_buf) catch {
+        assert_msg(false, "acquire publish_buffer failed")
+        return
+    }
+    assert_eq(entry_buf.call2_i64(50, 8), 42)
+}

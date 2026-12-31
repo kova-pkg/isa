@@ -164,6 +164,7 @@ pub enum RelocationKind {
     RipRel32,
     B26,
     B19,
+    B14,
     ADR21,
     ADRP21,
 }
@@ -181,6 +182,7 @@ impl RelocationKind {
             RelocationKind.RipRel32 => 4,
             RelocationKind.B26 => 4,
             RelocationKind.B19 => 4,
+            RelocationKind.B14 => 4,
             RelocationKind.ADR21 => 4,
             RelocationKind.ADRP21 => 4,
         }
@@ -192,6 +194,7 @@ impl RelocationKind {
         return match self {
             RelocationKind.B26 => true,
             RelocationKind.B19 => true,
+            RelocationKind.B14 => true,
             RelocationKind.ADR21 => true,
             RelocationKind.ADRP21 => true,
             _ => false,
@@ -206,6 +209,7 @@ impl RelocationKind {
             RelocationKind.RipRel32 => true,
             RelocationKind.B26 => true,
             RelocationKind.B19 => true,
+            RelocationKind.B14 => true,
             RelocationKind.ADR21 => true,
             RelocationKind.ADRP21 => true,
             _ => false,
@@ -635,6 +639,20 @@ impl CodeBuffer {
                 self.patch_u32_le(relocation.offset, (word & 0xff00001f) | bits)?
                 return Ok(void)
             },
+            RelocationKind.B14 => {
+                let delta = signed_diff_u64(target, pc_base)?
+                if (delta % 4) != 0 {
+                    return Err(IsaError.InvalidAlignment)
+                }
+                let immediate = delta / 4
+                if immediate < -8192 || immediate > 8191 {
+                    return Err(IsaError.RelocationOverflow)
+                }
+                let word = self.load_u32_le(relocation.offset)?
+                let bits = (i64_to_u32(immediate) & 0x00003fff) << 5
+                self.patch_u32_le(relocation.offset, (word & 0xfff8001f) | bits)?
+                return Ok(void)
+            },
             RelocationKind.ADR21 => {
                 let delta = signed_diff_u64(target, pc_base)?
                 if delta < -1048576 || delta > 1048575 {
@@ -642,8 +660,8 @@ impl CodeBuffer {
                 }
                 let word = self.load_u32_le(relocation.offset)?
                 let imm = i64_to_u32(delta) & 0x001fffff
-                let immlo = (imm >> 19) & 3
-                let immhi = imm & 0x0007ffff
+                let immlo = imm & 3
+                let immhi = (imm >> 2) & 0x0007ffff
                 let patched = (word & 0x9f00001f) | (immlo << 29) | (immhi << 5)
                 self.patch_u32_le(relocation.offset, patched)?
                 return Ok(void)
@@ -657,8 +675,8 @@ impl CodeBuffer {
                 }
                 let word = self.load_u32_le(relocation.offset)?
                 let imm = i64_to_u32(page_delta) & 0x001fffff
-                let immlo = (imm >> 19) & 3
-                let immhi = imm & 0x0007ffff
+                let immlo = imm & 3
+                let immhi = (imm >> 2) & 0x0007ffff
                 let patched = (word & 0x9f00001f) | (immlo << 29) | (immhi << 5)
                 self.patch_u32_le(relocation.offset, patched)?
                 return Ok(void)

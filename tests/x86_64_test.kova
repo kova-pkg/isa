@@ -56,19 +56,20 @@ fn test_x64_move_golden() -> void {
     assert_bytes_at(bytes, 0, [0x4d, 0x89, 0xca])
     assert_bytes_at(bytes, 3, [0x89, 0xc3])
     assert_bytes_at(bytes, 5, [0x48, 0x89, 0xc3])
-    assert_bytes_at(bytes, 8, [0x31, 0xc0])
-    assert_bytes_at(bytes, 10, [0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
-    assert_bytes_at(bytes, 20, [0x41, 0xb8, 0xff, 0xff, 0xff, 0x7f])
-    assert_bytes_at(bytes, 26, [0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff])
-    assert_bytes_at(bytes, 33, [0x48, 0x8b, 0x04, 0xb7])
-    assert_bytes_at(bytes, 37, [0x48, 0x89, 0x47, 0x10])
-    assert_bytes_at(bytes, 41, [0x4c, 0x8d, 0x4c, 0xf7, 0x18])
-    assert_bytes_at(bytes, 46, [0x48, 0x8b, 0x04, 0x24])
-    assert_bytes_at(bytes, 50, [0x48, 0x8b, 0x45, 0x00])
-    assert_bytes_at(bytes, 54, [0x4d, 0x8b, 0x44, 0x24, 0x08])
-    assert_bytes_at(bytes, 59, [0x4d, 0x89, 0x5d, 0xf8])
-    assert_bytes_at(bytes, 63, [0x41, 0x54])
-    assert_bytes_at(bytes, 65, [0x41, 0x5d])
+    // Flag-preserving `mov eax, 0` (5 bytes, zero-extends to rax without clobbering EFLAGS).
+    assert_bytes_at(bytes, 8, [0xb8, 0x00, 0x00, 0x00, 0x00])
+    assert_bytes_at(bytes, 13, [0x48, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
+    assert_bytes_at(bytes, 23, [0x41, 0xb8, 0xff, 0xff, 0xff, 0x7f])
+    assert_bytes_at(bytes, 29, [0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff])
+    assert_bytes_at(bytes, 36, [0x48, 0x8b, 0x04, 0xb7])
+    assert_bytes_at(bytes, 40, [0x48, 0x89, 0x47, 0x10])
+    assert_bytes_at(bytes, 44, [0x4c, 0x8d, 0x4c, 0xf7, 0x18])
+    assert_bytes_at(bytes, 49, [0x48, 0x8b, 0x04, 0x24])
+    assert_bytes_at(bytes, 53, [0x48, 0x8b, 0x45, 0x00])
+    assert_bytes_at(bytes, 57, [0x4d, 0x8b, 0x44, 0x24, 0x08])
+    assert_bytes_at(bytes, 62, [0x4d, 0x89, 0x5d, 0xf8])
+    assert_bytes_at(bytes, 66, [0x41, 0x54])
+    assert_bytes_at(bytes, 68, [0x41, 0x5d])
 }
 
 @test("x86_64 ALU immediate and shift encodings match golden bytes")
@@ -304,4 +305,56 @@ fn test_x64_sse2_golden() -> void {
         Ok(_) => assert_msg(false, "invalid gpr destination"),
         Err(err) => assert(err == IsaError.InvalidOperand),
     }
+}
+
+@test("x86_64 R1 regressions: flag-preserving zero, idiv RDX, atomic emit")
+fn test_x64_r1_regressions() -> void {
+    // 1. Explicit XOR-zero helper emits `xor eax, eax` / `xor r8d, r8d`.
+    let mut emitter = X64Emitter.with_capacity(64) catch {
+        assert_msg(false, "emitter allocation")
+        return
+    }
+    assert(emitter.zero_reg_clobber_flags(RAX).is_ok())
+    assert(emitter.zero_reg_clobber_flags(R8).is_ok())
+    assert(emitter.mov_ri64(R8, 0).is_ok())
+    // 2. idiv rejects RDX/EDX without emitting CQO/CDQ.
+    let before_idiv = emitter.len()
+    match emitter.idiv(RDX) {
+        Ok(_) => assert_msg(false, "idiv(RDX) must fail"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    assert_eq(emitter.len(), before_idiv)
+    // Raw cqo + idiv_raw remain available.
+    assert(emitter.cqo().is_ok())
+    assert(emitter.idiv_raw(RCX).is_ok())
+    assert(emitter.cdq().is_ok())
+    assert(emitter.idiv_raw(ECX).is_ok())
+    let image = emitter.finish() catch {
+        assert_msg(false, "finish")
+        return
+    }
+    let bytes = image.bytes()
+    assert_bytes_at(bytes, 0, [0x31, 0xc0])
+    assert_bytes_at(bytes, 2, [0x45, 0x31, 0xc0])
+    assert_bytes_at(bytes, 5, [0x41, 0xb8, 0x00, 0x00, 0x00, 0x00])
+    assert_bytes_at(bytes, 11, [0x48, 0x99, 0x48, 0xf7, 0xf9])
+    assert_bytes_at(bytes, 16, [0x99, 0xf7, 0xf9])
+
+    // 3. Failed jmp emits zero partial bytes and zero relocations.
+    let mut tiny = X64Emitter.with_capacity(1) catch {
+        assert_msg(false, "tiny emitter allocation")
+        return
+    }
+    let target = tiny.new_label()
+    match tiny.jmp(target) {
+        Ok(_) => assert_msg(false, "jmp must fail in 1-byte buffer"),
+        Err(err) => assert(err == IsaError.BufferLimit),
+    }
+    assert_eq(tiny.len(), 0)
+    let tiny_img = tiny.finish() catch {
+        assert_msg(false, "tiny finish")
+        return
+    }
+    assert_eq(tiny_img.len(), 0)
+    assert_eq(tiny_img.relocation_count(), 0)
 }

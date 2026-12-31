@@ -15,9 +15,10 @@ pub const MAX_SLAB_CAPACITY: i64 = 16777216
 pub const MIN_OS_PAGE_SIZE: i64 = 4096
 pub const MAX_OS_PAGE_SIZE: i64 = 65536
 
-// Ref-counted control block layout (all words are u64):
+// Logical ExecSlab control block layout (all words are u64):
 //   0 refs, 1 mapping base, 2 mapped bytes, 3 slab id, 4 page size,
-//   5 page count, 6 charged bytes, 7 published count, 8 poisoned, 9 reserved...
+//   5 page count, 6 charged bytes, 7 published count, 8 poisoned,
+//   9 writer lock, 10 owning arena ctrl, 11 arena start page
 //   16..16+page_count: page owner (start page + 1, zero means free)
 //   pub table: 4 words per possible publication (state, generation, pins, length)
 const CTRL_HEADER_WORDS: i64 = 16
@@ -32,6 +33,24 @@ const CTRL_CHARGED_WORD: i64 = 6
 const CTRL_PUBLISHED_WORD: i64 = 7
 const CTRL_POISONED_WORD: i64 = 8
 const CTRL_WRITER_LOCK_WORD: i64 = 9
+const CTRL_ARENA_WORD: i64 = 10
+const CTRL_ARENA_START_WORD: i64 = 11
+
+// Backing ExecArena control block layout (owns the single OS mapping):
+//   0 refs, 1 base, 2 mapped bytes, 3 arena id, 4 page size, 5 page count,
+//   6 allocated pages, 7 poisoned, 8 arena lock
+//   16..16+page_count: slab owner (start page + 1, zero means free)
+const ARENA_HEADER_WORDS: i64 = 16
+const ARENA_PAGE_TABLE_WORD: i64 = 16
+const ARENA_REF_WORD: i64 = 0
+const ARENA_BASE_WORD: i64 = 1
+const ARENA_MAPPED_WORD: i64 = 2
+const ARENA_ID_WORD: i64 = 3
+const ARENA_PAGE_SIZE_WORD: i64 = 4
+const ARENA_PAGE_COUNT_WORD: i64 = 5
+const ARENA_ALLOC_PAGES_WORD: i64 = 6
+const ARENA_POISONED_WORD: i64 = 7
+const ARENA_LOCK_WORD: i64 = 8
 
 const PUB_STATE_WORD: i64 = 0
 const PUB_GENERATION_WORD: i64 = 1
@@ -289,6 +308,18 @@ impl Drop for ExecEntry {
     }
 }
 
+/// Backing executable-memory arena that owns a single OS mapping (on Darwin
+/// ARM64, a single `MAP_JIT` region) and suballocates bounded logical
+/// `ExecSlab` instances.
+///
+/// NOTE: Pure Kova 0.5.2 only lowers `RODATA`/`TLS`/`VTABLE`/`CTX_SLOT` globals
+/// (no non-TLS process-global mutable variables), so multi-slab Darwin Hardened
+/// Runtime callers share one `ExecArena` explicitly via `alloc_slab`.
+@unique
+pub struct ExecArena {
+    ctrl: i64,
+}
+
 @unique
 pub struct ExecSlab {
     ctrl: i64,
@@ -425,10 +456,73 @@ fn release_pin_and_ref(ctrl: i64, start_page: i64, generation: u64) -> void {
 
 @no_alloc
 @no_suspend
+fn raw_arena_lock(arena_ctrl: i64) -> void {
+    let addr = ctrl_atomic_addr(arena_ctrl, ARENA_LOCK_WORD)
+    while !atomic_cmpxchg_u64_raw(addr, 0, 1, 0) {
+    }
+}
+
+@no_alloc
+@no_suspend
+fn raw_arena_unlock(arena_ctrl: i64) -> void {
+    store_word_release(arena_ctrl, ARENA_LOCK_WORD, 0)
+}
+
+@no_alloc
+@no_suspend
+fn raw_arena_retain(arena_ctrl: i64) -> void {
+    let _ = atomic_add_word(arena_ctrl, ARENA_REF_WORD, 1)
+}
+
+@no_alloc
+@no_suspend
+fn raw_arena_release(arena_ctrl: i64) -> void {
+    let refs_word = ctrl_atomic_addr(arena_ctrl, ARENA_REF_WORD)
+    if atomic_fetch_sub_u64(refs_word, 1) == 1 {
+        let base = ctrl_word(arena_ctrl, ARENA_BASE_WORD)
+        let mapped = builtin.lossy_to[i64](ctrl_word(arena_ctrl, ARENA_MAPPED_WORD))
+        platform_release_mapping(base, mapped)
+        free(builtin.lossy_to[usize](arena_ctrl))
+    }
+}
+
+@no_alloc
+@no_suspend
+fn raw_arena_free_pages(arena_ctrl: i64, start_page: i64, page_count: i64) -> void {
+    raw_arena_lock(arena_ctrl)
+    let mut index: i64 = 0
+    while index < page_count {
+        ctrl_set_word(arena_ctrl, ARENA_PAGE_TABLE_WORD + start_page + index, 0)
+        index += 1
+    }
+    let allocated = ctrl_word(arena_ctrl, ARENA_ALLOC_PAGES_WORD)
+    let count_u64 = builtin.lossy_to[u64](page_count)
+    if allocated >= count_u64 {
+        ctrl_set_word(arena_ctrl, ARENA_ALLOC_PAGES_WORD, allocated - count_u64)
+    } else {
+        ctrl_set_word(arena_ctrl, ARENA_ALLOC_PAGES_WORD, 0)
+    }
+    raw_arena_unlock(arena_ctrl)
+}
+
+@no_alloc
+@no_suspend
 fn arena_unmap_and_free(ctrl: i64) -> void {
-    let base = ctrl_word(ctrl, CTRL_BASE_WORD)
-    let mapped = builtin.lossy_to[i64](ctrl_word(ctrl, CTRL_MAPPED_WORD))
-    platform_release_mapping(base, mapped)
+    let arena_ctrl = builtin.lossy_to[i64](ctrl_word(ctrl, CTRL_ARENA_WORD))
+    if arena_ctrl != 0 {
+        let start_page = builtin.lossy_to[i64](ctrl_word(ctrl, CTRL_ARENA_START_WORD))
+        let page_count = ctrl_page_count(ctrl)
+        let poisoned = ctrl_word(ctrl, CTRL_POISONED_WORD)
+        if poisoned != 0 {
+            store_word_release(arena_ctrl, ARENA_POISONED_WORD, 1)
+        }
+        // Only return pages if the logical slab is clean; poisoned pages stay
+        // quarantined to fail closed.
+        if poisoned == 0 {
+            raw_arena_free_pages(arena_ctrl, start_page, page_count)
+        }
+        raw_arena_release(arena_ctrl)
+    }
     free(builtin.lossy_to[usize](ctrl))
 }
 
@@ -817,8 +911,8 @@ fn platform_release_mapping(address: u64, _bytes: i64) -> void {
     }
 }
 
-impl ExecSlab {
-    pub fn new(capacity: i64) -> Result[ExecSlab, IsaError] {
+impl ExecArena {
+    pub fn new(capacity: i64) -> Result[ExecArena, IsaError] {
         if capacity <= 0 {
             return Err(IsaError.InvalidOperand)
         }
@@ -839,41 +933,183 @@ impl ExecSlab {
         if page_count <= 0 {
             return Err(IsaError.BufferLimit)
         }
-        let pub_table_words = page_count * PUB_RECORD_WORDS
-        let total_words = CTRL_PAGE_TABLE_WORD + page_count + pub_table_words
+        let total_words = ARENA_PAGE_TABLE_WORD + page_count
         if total_words > MAX_I64 / 8 {
             return Err(IsaError.BufferLimit)
         }
-        let control_bytes = total_words * 8
-        let raw_ctrl = malloc(builtin.lossy_to[usize](control_bytes))
-        if raw_ctrl == 0 {
+        let raw_arena = malloc(builtin.lossy_to[usize](total_words * 8))
+        if raw_arena == 0 {
             return Err(IsaError.OutOfMemory)
         }
-        let ctrl = builtin.lossy_to[i64](raw_ctrl)
+        let arena_ctrl = builtin.lossy_to[i64](raw_arena)
         let base = match platform_allocate(mapped_bytes) {
             Ok(move address) => address,
             Err(error) => {
-                free(raw_ctrl)
+                free(raw_arena)
                 return Err(error)
             },
         }
         let mut word: i64 = 0
         while word < total_words {
+            ctrl_set_word(arena_ctrl, word, 0)
+            word += 1
+        }
+        let arena_id = next_buffer_id()
+        ctrl_set_word(arena_ctrl, ARENA_REF_WORD, 1)
+        ctrl_set_word(arena_ctrl, ARENA_BASE_WORD, base)
+        ctrl_set_word(arena_ctrl, ARENA_MAPPED_WORD, builtin.lossy_to[u64](mapped_bytes))
+        ctrl_set_word(arena_ctrl, ARENA_ID_WORD, arena_id)
+        ctrl_set_word(arena_ctrl, ARENA_PAGE_SIZE_WORD, builtin.lossy_to[u64](page_size))
+        ctrl_set_word(arena_ctrl, ARENA_PAGE_COUNT_WORD, builtin.lossy_to[u64](page_count))
+        ctrl_set_word(arena_ctrl, ARENA_ALLOC_PAGES_WORD, 0)
+        ctrl_set_word(arena_ctrl, ARENA_POISONED_WORD, 0)
+        ctrl_set_word(arena_ctrl, ARENA_LOCK_WORD, 0)
+        return Ok(ExecArena { ctrl: arena_ctrl })
+    }
+
+    pub fn with_default_capacity() -> Result[ExecArena, IsaError] {
+        return ExecArena.new(MAX_SLAB_CAPACITY)
+    }
+
+    pub fn alloc_slab(self, capacity: i64) -> Result[ExecSlab, IsaError] {
+        if self.ctrl == 0 || capacity <= 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        if load_word_acquire(self.ctrl, ARENA_POISONED_WORD) != 0 {
+            return Err(IsaError.PermissionDenied)
+        }
+        let page_size = builtin.lossy_to[i64](ctrl_word(self.ctrl, ARENA_PAGE_SIZE_WORD))
+        let total_pages = builtin.lossy_to[i64](ctrl_word(self.ctrl, ARENA_PAGE_COUNT_WORD))
+        let slab_bytes = align_up(capacity, page_size) catch {
+            return Err(IsaError.BufferLimit)
+        }
+        let slab_pages = slab_bytes / page_size
+        if slab_pages <= 0 || slab_pages > total_pages {
+            return Err(IsaError.BufferLimit)
+        }
+        let pub_table_words = slab_pages * PUB_RECORD_WORDS
+        let total_words = CTRL_PAGE_TABLE_WORD + slab_pages + pub_table_words
+        if total_words > MAX_I64 / 8 {
+            return Err(IsaError.BufferLimit)
+        }
+        let raw_ctrl = malloc(builtin.lossy_to[usize](total_words * 8))
+        if raw_ctrl == 0 {
+            return Err(IsaError.OutOfMemory)
+        }
+        let ctrl = builtin.lossy_to[i64](raw_ctrl)
+        raw_arena_lock(self.ctrl)
+        let mut start_page: i64 = 0
+        let mut found = false
+        while start_page + slab_pages <= total_pages {
+            let mut is_free = true
+            let mut offset: i64 = 0
+            while offset < slab_pages {
+                if ctrl_word(self.ctrl, ARENA_PAGE_TABLE_WORD + start_page + offset) != 0 {
+                    is_free = false
+                    break
+                }
+                offset += 1
+            }
+            if is_free {
+                found = true
+                break
+            }
+            start_page += 1
+        }
+        if !found {
+            raw_arena_unlock(self.ctrl)
+            free(raw_ctrl)
+            return Err(IsaError.BufferLimit)
+        }
+        let owner = builtin.lossy_to[u64](start_page + 1)
+        let mut mark: i64 = 0
+        while mark < slab_pages {
+            ctrl_set_word(self.ctrl, ARENA_PAGE_TABLE_WORD + start_page + mark, owner)
+            mark += 1
+        }
+        let allocated = ctrl_word(self.ctrl, ARENA_ALLOC_PAGES_WORD)
+        ctrl_set_word(self.ctrl, ARENA_ALLOC_PAGES_WORD, allocated + builtin.lossy_to[u64](slab_pages))
+        raw_arena_unlock(self.ctrl)
+
+        let mut word: i64 = 0
+        while word < total_words {
             ctrl_set_word(ctrl, word, 0)
             word += 1
         }
+        raw_arena_retain(self.ctrl)
+        let base = ctrl_word(self.ctrl, ARENA_BASE_WORD)
+            + builtin.lossy_to[u64](start_page * page_size)
         let slab_id = next_buffer_id()
         ctrl_set_word(ctrl, CTRL_REF_WORD, 1)
         ctrl_set_word(ctrl, CTRL_BASE_WORD, base)
-        ctrl_set_word(ctrl, CTRL_MAPPED_WORD, builtin.lossy_to[u64](mapped_bytes))
+        ctrl_set_word(ctrl, CTRL_MAPPED_WORD, builtin.lossy_to[u64](slab_bytes))
         ctrl_set_word(ctrl, CTRL_SLAB_ID_WORD, slab_id)
         ctrl_set_word(ctrl, CTRL_PAGE_SIZE_WORD, builtin.lossy_to[u64](page_size))
-        ctrl_set_word(ctrl, CTRL_PAGE_COUNT_WORD, builtin.lossy_to[u64](page_count))
+        ctrl_set_word(ctrl, CTRL_PAGE_COUNT_WORD, builtin.lossy_to[u64](slab_pages))
         ctrl_set_word(ctrl, CTRL_CHARGED_WORD, 0)
         ctrl_set_word(ctrl, CTRL_PUBLISHED_WORD, 0)
         ctrl_set_word(ctrl, CTRL_POISONED_WORD, 0)
         ctrl_set_word(ctrl, CTRL_WRITER_LOCK_WORD, 0)
+        ctrl_set_word(ctrl, CTRL_ARENA_WORD, builtin.lossy_to[u64](self.ctrl))
+        ctrl_set_word(ctrl, CTRL_ARENA_START_WORD, builtin.lossy_to[u64](start_page))
         return Ok(ExecSlab { ctrl: ctrl })
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn arena_id(self) -> u64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_word(self.ctrl, ARENA_ID_WORD)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn base_address(self) -> u64 {
+        if self.ctrl == 0 { return 0 }
+        return ctrl_word(self.ctrl, ARENA_BASE_WORD)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn page_size(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return builtin.lossy_to[i64](ctrl_word(self.ctrl, ARENA_PAGE_SIZE_WORD))
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        return builtin.lossy_to[i64](ctrl_word(self.ctrl, ARENA_MAPPED_WORD))
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn allocated_bytes(self) -> i64 {
+        if self.ctrl == 0 { return 0 }
+        let pages = builtin.lossy_to[i64](ctrl_word(self.ctrl, ARENA_ALLOC_PAGES_WORD))
+        return pages * self.page_size()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn available_bytes(self) -> i64 {
+        return self.capacity() - self.allocated_bytes()
+    }
+}
+
+impl Drop for ExecArena {
+    fn drop(move self) -> void {
+        if self.ctrl != 0 {
+            raw_arena_release(self.ctrl)
+        }
+    }
+}
+
+impl ExecSlab {
+    pub fn new(capacity: i64) -> Result[ExecSlab, IsaError] {
+        let arena = ExecArena.new(capacity)?
+        return arena.alloc_slab(capacity)
     }
 
     pub fn with_default_capacity() -> Result[ExecSlab, IsaError] {
@@ -931,7 +1167,12 @@ impl ExecSlab {
             cancel_reservation_internal(self.ctrl, reservation.start_page)
             return Err(IsaError.InvalidOperand)
         }
-        if image.base_address() != 0 && image.base_address() != reservation.address {
+        if image.is_placement_dependent() {
+            if image.base_address() != reservation.address {
+                cancel_reservation_internal(self.ctrl, reservation.start_page)
+                return Err(IsaError.InvalidOperand)
+            }
+        } else if image.base_address() != 0 && image.base_address() != reservation.address {
             cancel_reservation_internal(self.ctrl, reservation.start_page)
             return Err(IsaError.InvalidOperand)
         }
@@ -1000,8 +1241,16 @@ impl ExecSlab {
         if image.len() <= 0 {
             return Err(IsaError.InvalidOperand)
         }
+        if image.is_placement_dependent() && image.base_address() == 0 {
+            return Err(IsaError.InvalidOperand)
+        }
         let reservation = self.reserve(image.len())?
-        if image.base_address() != 0 && image.base_address() != reservation.address {
+        if image.is_placement_dependent() {
+            if image.base_address() != reservation.address {
+                cancel_reservation_internal(self.ctrl, reservation.start_page)
+                return Err(IsaError.InvalidOperand)
+            }
+        } else if image.base_address() != 0 && image.base_address() != reservation.address {
             cancel_reservation_internal(self.ctrl, reservation.start_page)
             return Err(IsaError.InvalidOperand)
         }

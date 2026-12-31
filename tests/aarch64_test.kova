@@ -379,3 +379,96 @@ fn test_a64_memory_branch_validation() -> void {
         Err(err) => assert(err == IsaError.UnresolvedLabel),
     }
 }
+
+@test("AArch64 distinguishes SP vs XZR and rejects invalid FMOV/writeback/partial emit")
+fn test_a64_r1_regressions() -> void {
+    // 1. SP and XZR are distinct and validate per operand class.
+    assert(SP != XZR)
+    assert(SP.is_sp())
+    assert(!SP.is_zero())
+    assert_eq(SP.code(), 31)
+    assert(!XZR.is_sp())
+    assert(XZR.is_zero())
+    assert_eq(XZR.code(), 31)
+
+    let mut emitter = A64Emitter.with_capacity(256) catch {
+        assert_msg(false, "emitter allocation")
+        return
+    }
+    // add_imm/sub_imm accept SP and reject XZR.
+    assert(emitter.add_imm(SP, SP, 16).is_ok())
+    assert(emitter.sub_imm(X0, SP, 8).is_ok())
+    match emitter.add_imm(X0, XZR, 1) {
+        Ok(_) => assert_msg(false, "add_imm must reject XZR as Rn"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.sub_imm(XZR, X0, 1) {
+        Ok(_) => assert_msg(false, "sub_imm must reject XZR as Rd"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    // adds_imm/subs_imm accept SP as Rn and XZR as Rd (never SP as Rd, never XZR as Rn).
+    assert(emitter.subs_imm(XZR, SP, 16).is_ok())
+    match emitter.adds_imm(SP, X0, 1) {
+        Ok(_) => assert_msg(false, "adds_imm must reject SP as Rd"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.subs_imm(X0, XZR, 1) {
+        Ok(_) => assert_msg(false, "subs_imm must reject XZR as Rn"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    // Shifted-register ALU accepts XZR and rejects SP.
+    assert(emitter.add(X0, XZR, X1).is_ok())
+    match emitter.add(X0, SP, X1) {
+        Ok(_) => assert_msg(false, "add shifted reg must reject SP"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    // Load/store base accepts SP and rejects XZR.
+    assert(emitter.ldr(X0, SP, 0).is_ok())
+    match emitter.ldr(X0, XZR, 0) {
+        Ok(_) => assert_msg(false, "ldr must reject XZR as base"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+
+    // 2. FMOV enforces fp64 == reg.is_64bit().
+    assert(emitter.fmov_gp_to_fp(V0, X1, true).is_ok())
+    assert(emitter.fmov_gp_to_fp(V0, W1, false).is_ok())
+    match emitter.fmov_gp_to_fp(V0, X1, false) {
+        Ok(_) => assert_msg(false, "fmov_gp_to_fp must reject XReg with fp64=false"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.fmov_fp_to_gp(W0, V1, true) {
+        Ok(_) => assert_msg(false, "fmov_fp_to_gp must reject WReg with fp64=true"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+
+    // 3. Writeback base overlap rejected for non-SP base.
+    match emitter.ldr_pre(X0, X0, 8) {
+        Ok(_) => assert_msg(false, "ldr_pre(X0, X0) must fail"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.str_post(W1, X1, -4) {
+        Ok(_) => assert_msg(false, "str_post(W1, X1) must fail"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.ldp_post(X0, X1, X0, 16) {
+        Ok(_) => assert_msg(false, "ldp_post overlapping Rt1 must fail"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match emitter.stp_pre(X0, X2, X2, -16) {
+        Ok(_) => assert_msg(false, "stp_pre overlapping Rt2 must fail"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    // SP writeback with XZR target is valid.
+    assert(emitter.str_pre(XZR, SP, -16).is_ok())
+
+    // 4. Failed multi-word mov_imm64 emits zero partial words.
+    let mut small = A64Emitter.with_capacity(8) catch {
+        assert_msg(false, "small emitter allocation")
+        return
+    }
+    match small.mov_imm64(X0, 0x1122334455667788) {
+        Ok(_) => assert_msg(false, "4-word mov_imm64 must fail in 8-byte buffer"),
+        Err(err) => assert(err == IsaError.BufferLimit),
+    }
+    assert_eq(small.len(), 0)
+}

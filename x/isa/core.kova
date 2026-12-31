@@ -585,9 +585,30 @@ impl CodeBuffer {
         if offset % 4 != 0 && kind.is_aarch64() {
             return Err(IsaError.InvalidAlignment)
         }
-        self.emit_zeroes(kind.size_bytes())?
-        self.add_relocation(Relocation { offset: offset, kind: kind, target: target, addend: addend })?
+        let width = kind.size_bytes()
+        if self.remaining() < width {
+            return Err(IsaError.BufferLimit)
+        }
+        let saved_bytes = self.bytes.len()
+        let saved_relocs = self.relocations.len()
+        self.emit_zeroes(width) catch |err| {
+            self.rollback_to(saved_bytes, saved_relocs)
+            return Err(err)
+        }
+        self.add_relocation(Relocation { offset: offset, kind: kind, target: target, addend: addend }) catch |err| {
+            self.rollback_to(saved_bytes, saved_relocs)
+            return Err(err)
+        }
         return Ok(offset)
+    }
+
+    fn rollback_to(mut self, byte_len: i64, reloc_len: i64) -> void {
+        if byte_len >= 0 && byte_len <= self.bytes.len() {
+            self.bytes.truncate(byte_len)
+        }
+        if reloc_len >= 0 && reloc_len <= self.relocations.len() {
+            self.relocations.truncate(reloc_len)
+        }
     }
 
     fn target_address(self, relocation: Relocation, base_address: u64) -> Result[u64, IsaError] {
@@ -730,6 +751,16 @@ impl CodeBuffer {
         }
     }
 
+    fn is_abs_kind(kind: RelocationKind) -> bool {
+        return match kind {
+            RelocationKind.Abs8 => true,
+            RelocationKind.Abs16 => true,
+            RelocationKind.Abs32 => true,
+            RelocationKind.Abs64 => true,
+            _ => false,
+        }
+    }
+
     pub fn finish(move self) -> Result[CodeImage, IsaError] {
         return self.finish_at(0)
     }
@@ -737,6 +768,7 @@ impl CodeBuffer {
     pub fn finish_at(move mut self, base_address: u64) -> Result[CodeImage, IsaError] {
         let count = self.relocations.len()
         let mut remaining = Vec[Relocation].new()
+        let mut placement_dependent = false
         let mut index: i64 = 0
         while index < count {
             let relocation = self.relocations.index_get(index)
@@ -748,34 +780,40 @@ impl CodeBuffer {
                 RelocTarget.Label(label) => {
                     let _ = self.resolve_label(label)?
                     let target = self.target_address(relocation, base_address)?
-                    match relocation.kind {
-                        RelocationKind.Abs8 => self.patch_absolute(relocation, target)?,
-                        RelocationKind.Abs16 => self.patch_absolute(relocation, target)?,
-                        RelocationKind.Abs32 => self.patch_absolute(relocation, target)?,
-                        RelocationKind.Abs64 => self.patch_absolute(relocation, target)?,
-                        _ => self.patch_relative_word(relocation, base_address)?,
+                    if CodeBuffer.is_abs_kind(relocation.kind) {
+                        placement_dependent = true
+                        self.patch_absolute(relocation, target)?
+                    } else {
+                        match relocation.kind {
+                            RelocationKind.ADRP21 => { placement_dependent = true },
+                            _ => {},
+                        }
+                        self.patch_relative_word(relocation, base_address)?
                     }
                 },
                 RelocTarget.Absolute(_) => {
                     let target = self.target_address(relocation, base_address)?
-                    match relocation.kind {
-                        RelocationKind.Abs8 => self.patch_absolute(relocation, target)?,
-                        RelocationKind.Abs16 => self.patch_absolute(relocation, target)?,
-                        RelocationKind.Abs32 => self.patch_absolute(relocation, target)?,
-                        RelocationKind.Abs64 => self.patch_absolute(relocation, target)?,
-                        _ => self.patch_relative_word(relocation, base_address)?,
+                    if CodeBuffer.is_abs_kind(relocation.kind) {
+                        self.patch_absolute(relocation, target)?
+                    } else {
+                        placement_dependent = true
+                        self.patch_relative_word(relocation, base_address)?
                     }
                 },
             }
             index += 1
         }
         let resolved = remaining.is_empty()
+        let source_buffer_id = self.buffer_id
         let CodeBuffer { bytes: move bytes, .. } = move self
         return Ok(CodeImage {
             bytes: bytes,
             relocations: remaining,
+            label_offsets: Vec[i64].new(),
+            source_buffer_id: source_buffer_id,
             base_address: base_address,
             fully_resolved: resolved,
+            placement_dependent: placement_dependent,
         })
     }
 
@@ -793,12 +831,28 @@ impl CodeBuffer {
             }
             index += 1
         }
+        let label_count = self.labels.len()
+        let mut label_offsets = Vec[i64].with_capacity(label_count)
+        let mut label_index: i64 = 0
+        while label_index < label_count {
+            let state = self.labels.index_get(label_index)
+            if state.bound {
+                label_offsets.push(state.offset)
+            } else {
+                label_offsets.push(-1)
+            }
+            label_index += 1
+        }
+        let source_buffer_id = self.buffer_id
         let CodeBuffer { bytes: move bytes, relocations: move relocations, .. } = move self
         return Ok(CodeImage {
             bytes: bytes,
             relocations: relocations,
+            label_offsets: label_offsets,
+            source_buffer_id: source_buffer_id,
             base_address: 0,
             fully_resolved: false,
+            placement_dependent: false,
         })
     }
 }
@@ -806,8 +860,11 @@ impl CodeBuffer {
 pub struct CodeImage {
     bytes: Vec[u8],
     relocations: Vec[Relocation],
+    label_offsets: Vec[i64],
+    source_buffer_id: u64,
     base_address: u64,
     fully_resolved: bool,
+    placement_dependent: bool,
 }
 
 impl CodeImage {
@@ -843,6 +900,41 @@ impl CodeImage {
 
     @no_alloc
     @no_suspend
+    pub fn label_offsets(self) -> []i64 {
+        return self.label_offsets.as_slice()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn label_count(self) -> i64 {
+        return self.label_offsets.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn label_offset_by_id(self, id: u32) -> Option[i64] {
+        let index = id as i64
+        if index < 0 || index >= self.label_offsets.len() {
+            return None
+        }
+        let offset = self.label_offsets.index_get(index)
+        if offset < 0 {
+            return None
+        }
+        return Some(offset)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn label_offset(self, label: Label) -> Option[i64] {
+        if label.buffer_id() != self.source_buffer_id {
+            return None
+        }
+        return self.label_offset_by_id(label.id())
+    }
+
+    @no_alloc
+    @no_suspend
     pub fn is_fully_resolved(self) -> bool {
         return self.fully_resolved
     }
@@ -851,6 +943,12 @@ impl CodeImage {
     @no_suspend
     pub fn is_relocatable(self) -> bool {
         return !self.fully_resolved
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_placement_dependent(self) -> bool {
+        return self.placement_dependent
     }
 
     @no_alloc

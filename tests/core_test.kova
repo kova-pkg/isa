@@ -269,8 +269,41 @@ fn test_x86_and_absolute_relocations() -> void {
     }
     assert(relocatable_image.is_relocatable())
     assert_eq(relocatable_image.relocation_count(), 1)
+    assert_eq(relocatable_image.label_count(), 1)
+    assert_eq(relocatable_image.label_offset(reloc_label), Some(4))
+    assert_eq(relocatable_image.label_offset_by_id(reloc_label.id()), Some(4))
     assert_eq(relocatable_image.bytes()[0], 0)
     assert_eq(relocatable_image.bytes()[3], 20)
+
+    // Placement-dependent images (`Abs64` of local label) are flagged explicitly.
+    let mut abs_buf = CodeBuffer.with_capacity(32) catch {
+        assert_msg(false, "abs buffer")
+        return
+    }
+    let abs_label = abs_buf.new_label()
+    assert(abs_buf.emit_relocation(RelocationKind.Abs64, RelocTarget.Label(abs_label), 0).is_ok())
+    assert(abs_buf.bind_label(abs_label).is_ok())
+    let abs_image = abs_buf.finish() catch {
+        assert_msg(false, "abs finish")
+        return
+    }
+    assert(abs_image.is_fully_resolved())
+    assert(abs_image.is_placement_dependent())
+    assert_eq(abs_image.base_address(), 0)
+    assert_eq(abs_image.bytes()[0], 8)
+
+    // Failed emit_relocation leaves bytes and relocation count unchanged.
+    let mut tiny = CodeBuffer.with_capacity(3) catch {
+        assert_msg(false, "tiny buffer")
+        return
+    }
+    let tiny_label = tiny.new_label()
+    match tiny.emit_relocation(RelocationKind.Rel32, RelocTarget.Label(tiny_label), 0) {
+        Ok(_) => assert_msg(false, "emit_relocation must fail on undersized buffer"),
+        Err(err) => assert(err == IsaError.BufferLimit),
+    }
+    assert_eq(tiny.len(), 0)
+    assert_eq(tiny.relocation_count(), 0)
 }
 
 @test("PC tables validate monotonic offsets and bounded lookup")

@@ -2,6 +2,10 @@
 
 package x.isa
 
+// Raw tag for SP/WSP keeps XReg/WReg 1-byte and distinct from XZR/WZR (31),
+// while preserving invalid-register rejection for raw == 32..158 and >= 160.
+const SP_RAW: u8 = 159
+
 @derive(PartialEq, Eq, BitwiseCopy)
 pub struct XReg {
     pub raw: u8,
@@ -11,6 +15,7 @@ impl XReg {
     @no_alloc
     @no_suspend
     pub fn code(self) -> u32 {
+        if self.raw == SP_RAW { return 31 }
         return self.raw as u32
     }
 
@@ -18,6 +23,12 @@ impl XReg {
     @no_suspend
     pub fn is_zero(self) -> bool {
         return self.raw == 31
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_sp(self) -> bool {
+        return self.raw == SP_RAW
     }
 }
 
@@ -30,6 +41,7 @@ impl WReg {
     @no_alloc
     @no_suspend
     pub fn code(self) -> u32 {
+        if self.raw == SP_RAW { return 31 }
         return self.raw as u32
     }
 
@@ -37,6 +49,12 @@ impl WReg {
     @no_suspend
     pub fn is_zero(self) -> bool {
         return self.raw == 31
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_sp(self) -> bool {
+        return self.raw == SP_RAW
     }
 }
 
@@ -120,7 +138,7 @@ pub const X30: XReg = XReg { raw: 30 }
 pub const FP: XReg = XReg { raw: 29 }
 pub const LR: XReg = XReg { raw: 30 }
 pub const XZR: XReg = XReg { raw: 31 }
-pub const SP: XReg = XReg { raw: 31 }
+pub const SP: XReg = XReg { raw: SP_RAW }
 
 pub const W0: WReg = WReg { raw: 0 }
 pub const W1: WReg = WReg { raw: 1 }
@@ -154,7 +172,7 @@ pub const W28: WReg = WReg { raw: 28 }
 pub const W29: WReg = WReg { raw: 29 }
 pub const W30: WReg = WReg { raw: 30 }
 pub const WZR: WReg = WReg { raw: 31 }
-pub const WSP: WReg = WReg { raw: 31 }
+pub const WSP: WReg = WReg { raw: SP_RAW }
 
 pub const V0: VReg = VReg { raw: 0 }
 pub const V1: VReg = VReg { raw: 1 }
@@ -273,10 +291,50 @@ fn checked_reg[R: Gpr](register: R) -> Result[u32, IsaError] {
     return Ok(raw as u32)
 }
 
+fn checked_reg_sp[R: Gpr](register: R) -> Result[u32, IsaError] {
+    let raw = register.raw_code()
+    if raw == SP_RAW {
+        return Ok(31)
+    }
+    if raw > 30 {
+        return Err(IsaError.InvalidOperand)
+    }
+    return Ok(raw as u32)
+}
+
+fn checked_reg_no31[R: Gpr](register: R) -> Result[u32, IsaError] {
+    let raw = register.raw_code()
+    if raw > 30 {
+        return Err(IsaError.InvalidOperand)
+    }
+    return Ok(raw as u32)
+}
+
 @no_alloc
 @no_suspend
 fn checked_xreg(register: XReg) -> Result[u32, IsaError] {
     if register.raw > 31 {
+        return Err(IsaError.InvalidOperand)
+    }
+    return Ok(register.raw as u32)
+}
+
+@no_alloc
+@no_suspend
+fn checked_xreg_sp(register: XReg) -> Result[u32, IsaError] {
+    if register.raw == SP_RAW {
+        return Ok(31)
+    }
+    if register.raw > 30 {
+        return Err(IsaError.InvalidOperand)
+    }
+    return Ok(register.raw as u32)
+}
+
+@no_alloc
+@no_suspend
+fn checked_xreg_no31(register: XReg) -> Result[u32, IsaError] {
+    if register.raw > 30 {
         return Err(IsaError.InvalidOperand)
     }
     return Ok(register.raw as u32)
@@ -552,7 +610,7 @@ impl A64Emitter {
     }
 
     pub fn cmp_imm[R: Gpr](mut self, rn: R, imm: i64) -> Result[void, IsaError] {
-        let n = checked_reg(rn)?
+        let n = checked_reg_sp(rn)?
         let immediate = checked_imm12(imm)?
         return self.emit_word(sf_bit(rn.is_64bit()) | 0x7100001f | (immediate << 10) | (n << 5))
     }
@@ -577,9 +635,17 @@ impl A64Emitter {
         return self.emit_word(sf_bit(rd.is_64bit()) | 0x1a800000 | (m << 16) | (cond.code() << 12) | (n << 5) | d)
     }
 
-    fn add_sub_imm_base[R: Gpr](mut self, rd: R, rn: R, imm: i64, shift: u32, base: u32) -> Result[void, IsaError] {
-        let d = checked_reg(rd)?
-        let n = checked_reg(rn)?
+    fn add_sub_imm_base[R: Gpr](
+        mut self,
+        rd: R,
+        rn: R,
+        imm: i64,
+        shift: u32,
+        base: u32,
+        rd_allows_sp: bool,
+    ) -> Result[void, IsaError] {
+        let d = if rd_allows_sp { checked_reg_sp(rd)? } else { checked_reg(rd)? }
+        let n = checked_reg_sp(rn)?
         let immediate = checked_imm12(imm)?
         if shift != 0 && shift != 12 {
             return Err(IsaError.InvalidOperand)
@@ -589,39 +655,39 @@ impl A64Emitter {
     }
 
     pub fn add_imm[R: Gpr](mut self, rd: R, rn: R, imm: i64) -> Result[void, IsaError] {
-        return self.add_sub_imm_base(rd, rn, imm, 0, 0x11000000)
+        return self.add_sub_imm_base(rd, rn, imm, 0, 0x11000000, true)
     }
 
     pub fn add_imm_shifted[R: Gpr](mut self, rd: R, rn: R, imm: i64, shift: u32) -> Result[void, IsaError] {
-        return self.add_sub_imm_base(rd, rn, imm, shift, 0x11000000)
+        return self.add_sub_imm_base(rd, rn, imm, shift, 0x11000000, true)
     }
 
     pub fn sub_imm[R: Gpr](mut self, rd: R, rn: R, imm: i64) -> Result[void, IsaError] {
-        return self.add_sub_imm_base(rd, rn, imm, 0, 0x51000000)
+        return self.add_sub_imm_base(rd, rn, imm, 0, 0x51000000, true)
     }
 
     pub fn sub_imm_shifted[R: Gpr](mut self, rd: R, rn: R, imm: i64, shift: u32) -> Result[void, IsaError] {
-        return self.add_sub_imm_base(rd, rn, imm, shift, 0x51000000)
+        return self.add_sub_imm_base(rd, rn, imm, shift, 0x51000000, true)
     }
 
     pub fn adds_imm[R: Gpr](mut self, rd: R, rn: R, imm: i64) -> Result[void, IsaError] {
-        return self.add_sub_imm_base(rd, rn, imm, 0, 0x31000000)
+        return self.add_sub_imm_base(rd, rn, imm, 0, 0x31000000, false)
     }
 
     pub fn adds_imm_shifted[R: Gpr](mut self, rd: R, rn: R, imm: i64, shift: u32) -> Result[void, IsaError] {
-        return self.add_sub_imm_base(rd, rn, imm, shift, 0x31000000)
+        return self.add_sub_imm_base(rd, rn, imm, shift, 0x31000000, false)
     }
 
     pub fn subs_imm[R: Gpr](mut self, rd: R, rn: R, imm: i64) -> Result[void, IsaError] {
-        return self.add_sub_imm_base(rd, rn, imm, 0, 0x71000000)
+        return self.add_sub_imm_base(rd, rn, imm, 0, 0x71000000, false)
     }
 
     pub fn subs_imm_shifted[R: Gpr](mut self, rd: R, rn: R, imm: i64, shift: u32) -> Result[void, IsaError] {
-        return self.add_sub_imm_base(rd, rn, imm, shift, 0x71000000)
+        return self.add_sub_imm_base(rd, rn, imm, shift, 0x71000000, false)
     }
 
     pub fn and_imm[R: Gpr](mut self, rd: R, rn: R, value: i64) -> Result[void, IsaError] {
-        let d = checked_reg(rd)?
+        let d = checked_reg_sp(rd)?
         let n = checked_reg(rn)?
         let bits = logical_immediate_bits(value, rd.is_64bit())?
         let base: u32 = if rd.is_64bit() { 0x92000000 } else { 0x12000000 }
@@ -629,7 +695,7 @@ impl A64Emitter {
     }
 
     pub fn orr_imm[R: Gpr](mut self, rd: R, rn: R, value: i64) -> Result[void, IsaError] {
-        let d = checked_reg(rd)?
+        let d = checked_reg_sp(rd)?
         let n = checked_reg(rn)?
         let bits = logical_immediate_bits(value, rd.is_64bit())?
         let base: u32 = if rd.is_64bit() { 0xb2000000 } else { 0x32000000 }
@@ -637,7 +703,7 @@ impl A64Emitter {
     }
 
     pub fn eor_imm[R: Gpr](mut self, rd: R, rn: R, value: i64) -> Result[void, IsaError] {
-        let d = checked_reg(rd)?
+        let d = checked_reg_sp(rd)?
         let n = checked_reg(rn)?
         let bits = logical_immediate_bits(value, rd.is_64bit())?
         let base: u32 = if rd.is_64bit() { 0xd2000000 } else { 0x52000000 }
@@ -742,7 +808,18 @@ impl A64Emitter {
             if chunk == 65535 { ffff_chunks += 1 }
             hw += 1
         }
-        if ffff_chunks > zero_chunks {
+        let use_movn = ffff_chunks > zero_chunks
+        let word_count: i64 = if use_movn {
+            if ffff_chunks == 4 { 1 } else { 4 - ffff_chunks }
+        } else {
+            if zero_chunks == 4 { 1 } else { 4 - zero_chunks }
+        }
+        if self.buffer.remaining() < word_count * 4 {
+            return Err(IsaError.BufferLimit)
+        }
+        let saved_bytes = self.buffer.len()
+        let saved_relocs = self.buffer.relocation_count()
+        if use_movn {
             let mut first = true
             hw = 0
             while hw < 4 {
@@ -756,12 +833,18 @@ impl A64Emitter {
                     } else {
                         0xf2800000 | ((hw as u32) << 21) | ((chunk as u32) << 5) | d
                     }
-                    self.emit_word(word)?
+                    self.emit_word(word) catch |err| {
+                        self.buffer.rollback_to(saved_bytes, saved_relocs)
+                        return Err(err)
+                    }
                 }
                 hw += 1
             }
             if first {
-                self.emit_word(0x92800000 | d)?
+                self.emit_word(0x92800000 | d) catch |err| {
+                    self.buffer.rollback_to(saved_bytes, saved_relocs)
+                    return Err(err)
+                }
             }
             return Ok(void)
         }
@@ -777,12 +860,18 @@ impl A64Emitter {
                 } else {
                     0xf2800000 | ((hw as u32) << 21) | ((chunk as u32) << 5) | d
                 }
-                self.emit_word(word)?
+                self.emit_word(word) catch |err| {
+                    self.buffer.rollback_to(saved_bytes, saved_relocs)
+                    return Err(err)
+                }
             }
             hw += 1
         }
         if first {
-            self.emit_word(0xd2800000 | d)?
+            self.emit_word(0xd2800000 | d) catch |err| {
+                self.buffer.rollback_to(saved_bytes, saved_relocs)
+                return Err(err)
+            }
         }
         return Ok(void)
     }
@@ -860,6 +949,10 @@ impl A64Emitter {
         base: u32,
         pre: bool,
     ) -> Result[void, IsaError] {
+        // Armv8-A CONSTRAINED UNPREDICTABLE: writeback base != 31 (SP) must not alias Rt.
+        if rn != 31 && rt == rn {
+            return Err(IsaError.InvalidOperand)
+        }
         let imm9 = A64Emitter.unscaled_offset(offset)?
         let mode: u32 = if pre { 0x0c00 } else { 0x0400 }
         return self.emit_word(base | mode | (imm9 << 12) | (rn << 5) | rt)
@@ -867,7 +960,7 @@ impl A64Emitter {
 
     pub fn ldr[R: Gpr](mut self, rt: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         if rt.is_64bit() {
             return self.emit_memory_auto(t, n, offset, 8, 0xf9400000, 0xf8400000)
         }
@@ -876,7 +969,7 @@ impl A64Emitter {
 
     pub fn str[R: Gpr](mut self, rt: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         if rt.is_64bit() {
             return self.emit_memory_auto(t, n, offset, 8, 0xf9000000, 0xf8000000)
         }
@@ -885,7 +978,7 @@ impl A64Emitter {
 
     pub fn ldr_scaled[R: Gpr](mut self, rt: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         if rt.is_64bit() {
             return self.emit_memory_scaled(t, n, offset, 8, 0xf9400000)
         }
@@ -894,7 +987,7 @@ impl A64Emitter {
 
     pub fn ldr_unscaled[R: Gpr](mut self, rt: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         if rt.is_64bit() {
             return self.emit_memory_unscaled(t, n, offset, 0xf8400000)
         }
@@ -903,7 +996,7 @@ impl A64Emitter {
 
     pub fn str_scaled[R: Gpr](mut self, rt: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         if rt.is_64bit() {
             return self.emit_memory_scaled(t, n, offset, 8, 0xf9000000)
         }
@@ -912,7 +1005,7 @@ impl A64Emitter {
 
     pub fn str_unscaled[R: Gpr](mut self, rt: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         if rt.is_64bit() {
             return self.emit_memory_unscaled(t, n, offset, 0xf8000000)
         }
@@ -921,7 +1014,7 @@ impl A64Emitter {
 
     pub fn ldr_pre[R: Gpr](mut self, rt: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         if rt.is_64bit() {
             return self.emit_memory_indexed(t, n, offset, 0xf8400000, true)
         }
@@ -930,7 +1023,7 @@ impl A64Emitter {
 
     pub fn ldr_post[R: Gpr](mut self, rt: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         if rt.is_64bit() {
             return self.emit_memory_indexed(t, n, offset, 0xf8400000, false)
         }
@@ -939,7 +1032,7 @@ impl A64Emitter {
 
     pub fn str_pre[R: Gpr](mut self, rt: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         if rt.is_64bit() {
             return self.emit_memory_indexed(t, n, offset, 0xf8000000, true)
         }
@@ -948,7 +1041,7 @@ impl A64Emitter {
 
     pub fn str_post[R: Gpr](mut self, rt: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         if rt.is_64bit() {
             return self.emit_memory_indexed(t, n, offset, 0xf8000000, false)
         }
@@ -957,91 +1050,91 @@ impl A64Emitter {
 
     pub fn ldrb(mut self, rt: WReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_auto(t, n, offset, 1, 0x39400000, 0x38400000)
     }
 
     pub fn strb(mut self, rt: WReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_auto(t, n, offset, 1, 0x39000000, 0x38000000)
     }
 
     pub fn ldrh(mut self, rt: WReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_auto(t, n, offset, 2, 0x79400000, 0x78400000)
     }
 
     pub fn strh(mut self, rt: WReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_auto(t, n, offset, 2, 0x79000000, 0x78000000)
     }
 
     pub fn ldrsw(mut self, rt: XReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_auto(t, n, offset, 4, 0xb9800000, 0xb8800000)
     }
 
     pub fn ldrb_pre(mut self, rt: WReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_indexed(t, n, offset, 0x38400000, true)
     }
 
     pub fn ldrb_post(mut self, rt: WReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_indexed(t, n, offset, 0x38400000, false)
     }
 
     pub fn strb_pre(mut self, rt: WReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_indexed(t, n, offset, 0x38000000, true)
     }
 
     pub fn strb_post(mut self, rt: WReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_indexed(t, n, offset, 0x38000000, false)
     }
 
     pub fn ldrh_pre(mut self, rt: WReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_indexed(t, n, offset, 0x78400000, true)
     }
 
     pub fn ldrh_post(mut self, rt: WReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_indexed(t, n, offset, 0x78400000, false)
     }
 
     pub fn strh_pre(mut self, rt: WReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_indexed(t, n, offset, 0x78000000, true)
     }
 
     pub fn strh_post(mut self, rt: WReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_indexed(t, n, offset, 0x78000000, false)
     }
 
     pub fn ldrsw_pre(mut self, rt: XReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_indexed(t, n, offset, 0xb8800000, true)
     }
 
     pub fn ldrsw_post(mut self, rt: XReg, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t = checked_reg(rt)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         return self.emit_memory_indexed(t, n, offset, 0xb8800000, false)
     }
 
@@ -1094,6 +1187,10 @@ impl A64Emitter {
         if is_load && rt1_code == rt2_code {
             return Err(IsaError.InvalidOperand)
         }
+        // Armv8-A CONSTRAINED UNPREDICTABLE: writeback base != 31 (SP) must not alias Rt1 or Rt2.
+        if mode != 0 && rn_code != 31 && (rt1_code == rn_code || rt2_code == rn_code) {
+            return Err(IsaError.InvalidOperand)
+        }
         let imm7 = A64Emitter.pair_imm7(offset, width)?
         let base = A64Emitter.pair_base(width == 8, is_load, mode)
         return self.emit_word(base | (imm7 << 15) | (rt2_code << 10) | (rn_code << 5) | rt1_code)
@@ -1102,7 +1199,7 @@ impl A64Emitter {
     pub fn ldp[R: Gpr](mut self, rt1: R, rt2: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t1 = checked_reg(rt1)?
         let t2 = checked_reg(rt2)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         let width: i64 = if rt1.is_64bit() { 8 } else { 4 }
         return self.emit_pair(t1, t2, n, offset, width, true, 0)
     }
@@ -1110,7 +1207,7 @@ impl A64Emitter {
     pub fn ldp_pre[R: Gpr](mut self, rt1: R, rt2: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t1 = checked_reg(rt1)?
         let t2 = checked_reg(rt2)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         let width: i64 = if rt1.is_64bit() { 8 } else { 4 }
         return self.emit_pair(t1, t2, n, offset, width, true, 1)
     }
@@ -1118,7 +1215,7 @@ impl A64Emitter {
     pub fn ldp_post[R: Gpr](mut self, rt1: R, rt2: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t1 = checked_reg(rt1)?
         let t2 = checked_reg(rt2)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         let width: i64 = if rt1.is_64bit() { 8 } else { 4 }
         return self.emit_pair(t1, t2, n, offset, width, true, 2)
     }
@@ -1126,7 +1223,7 @@ impl A64Emitter {
     pub fn stp[R: Gpr](mut self, rt1: R, rt2: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t1 = checked_reg(rt1)?
         let t2 = checked_reg(rt2)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         let width: i64 = if rt1.is_64bit() { 8 } else { 4 }
         return self.emit_pair(t1, t2, n, offset, width, false, 0)
     }
@@ -1134,7 +1231,7 @@ impl A64Emitter {
     pub fn stp_pre[R: Gpr](mut self, rt1: R, rt2: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t1 = checked_reg(rt1)?
         let t2 = checked_reg(rt2)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         let width: i64 = if rt1.is_64bit() { 8 } else { 4 }
         return self.emit_pair(t1, t2, n, offset, width, false, 1)
     }
@@ -1142,7 +1239,7 @@ impl A64Emitter {
     pub fn stp_post[R: Gpr](mut self, rt1: R, rt2: R, rn: XReg, offset: i64) -> Result[void, IsaError] {
         let t1 = checked_reg(rt1)?
         let t2 = checked_reg(rt2)?
-        let n = checked_xreg(rn)?
+        let n = checked_xreg_sp(rn)?
         let width: i64 = if rt1.is_64bit() { 8 } else { 4 }
         return self.emit_pair(t1, t2, n, offset, width, false, 2)
     }
@@ -1157,9 +1254,17 @@ impl A64Emitter {
         if label.buffer_id() != self.buffer.buffer_id() {
             return Err(IsaError.InvalidLabel)
         }
-        let offset = self.buffer.len()
-        self.emit_word(word)?
-        return self.buffer.fixup_label(offset, kind, label, addend)
+        let saved_bytes = self.buffer.len()
+        let saved_relocs = self.buffer.relocation_count()
+        self.emit_word(word) catch |err| {
+            self.buffer.rollback_to(saved_bytes, saved_relocs)
+            return Err(err)
+        }
+        self.buffer.fixup_label(saved_bytes, kind, label, addend) catch |err| {
+            self.buffer.rollback_to(saved_bytes, saved_relocs)
+            return Err(err)
+        }
+        return Ok(void)
     }
 
     pub fn b(mut self, label: Label) -> Result[void, IsaError] {
@@ -1209,34 +1314,22 @@ impl A64Emitter {
     }
 
     pub fn adr(mut self, rd: XReg, label: Label) -> Result[void, IsaError] {
-        let d = checked_xreg(rd)?
-        if d == 31 {
-            return Err(IsaError.InvalidOperand)
-        }
+        let d = checked_xreg_no31(rd)?
         return self.emit_label_fixup(0x10000000 | d, RelocationKind.ADR21, label, 0)
     }
 
     pub fn adrp(mut self, rd: XReg, label: Label) -> Result[void, IsaError] {
-        let d = checked_xreg(rd)?
-        if d == 31 {
-            return Err(IsaError.InvalidOperand)
-        }
+        let d = checked_xreg_no31(rd)?
         return self.emit_label_fixup(0x90000000 | d, RelocationKind.ADRP21, label, 0)
     }
 
     pub fn blr(mut self, rn: XReg) -> Result[void, IsaError] {
-        let n = checked_xreg(rn)?
-        if n == 31 {
-            return Err(IsaError.InvalidOperand)
-        }
+        let n = checked_xreg_no31(rn)?
         return self.emit_word(0xd63f0000 | (n << 5))
     }
 
     pub fn br(mut self, rn: XReg) -> Result[void, IsaError] {
-        let n = checked_xreg(rn)?
-        if n == 31 {
-            return Err(IsaError.InvalidOperand)
-        }
+        let n = checked_xreg_no31(rn)?
         return self.emit_word(0xd61f0000 | (n << 5))
     }
 
@@ -1245,10 +1338,7 @@ impl A64Emitter {
     }
 
     pub fn ret_reg(mut self, rn: XReg) -> Result[void, IsaError] {
-        let n = checked_xreg(rn)?
-        if n == 31 {
-            return Err(IsaError.InvalidOperand)
-        }
+        let n = checked_xreg_no31(rn)?
         return self.emit_word(0xd65f0000 | (n << 5))
     }
 
@@ -1350,12 +1440,18 @@ impl A64Emitter {
     }
 
     pub fn fmov_gp_to_fp[R: Gpr](mut self, vd: VReg, rn: R, fp64: bool) -> Result[void, IsaError] {
+        if fp64 != rn.is_64bit() {
+            return Err(IsaError.InvalidOperand)
+        }
         let d = checked_vreg(vd)?
         let n = checked_reg(rn)?
         return self.emit_word(sf_bit(rn.is_64bit()) | 0x1e270000 | ftype_bit(fp64) | (n << 5) | d)
     }
 
     pub fn fmov_fp_to_gp[R: Gpr](mut self, rd: R, vn: VReg, fp64: bool) -> Result[void, IsaError] {
+        if fp64 != rd.is_64bit() {
+            return Err(IsaError.InvalidOperand)
+        }
         let d = checked_reg(rd)?
         let n = checked_vreg(vn)?
         return self.emit_word(sf_bit(rd.is_64bit()) | 0x1e260000 | ftype_bit(fp64) | (n << 5) | d)

@@ -3,7 +3,7 @@
 package tests.aarch64
 
 import x.isa.{
-    A64Emitter, Cond, IsaError, MIN_I64, SP, V0, V1, V2, W0, W1, W2, X0, X1,
+    A64Emitter, Cond, IsaError, MIN_I64, SP, V0, V1, V2, W0, W1, W2, WReg, X0, X1,
     X2, X8, X9, XReg, XZR,
 }
 
@@ -144,10 +144,24 @@ fn test_a64_validation() -> void {
     }
 
     let mut emitter = A64Emitter.new()
-    match emitter.add(XReg { raw: 32 }, X1, X2) {
-        Ok(_) => assert_msg(false, "bad register"),
+    match XReg.from_raw(32) {
+        Ok(_) => assert_msg(false, "bad XReg 32"),
         Err(err) => assert(err == IsaError.InvalidOperand),
     }
+    match XReg.from_raw(159) {
+        Ok(_) => assert_msg(false, "raw 159 must not become SP"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    match WReg.from_raw(159) {
+        Ok(_) => assert_msg(false, "raw 159 must not become WSP"),
+        Err(err) => assert(err == IsaError.InvalidOperand),
+    }
+    let valid_zr = XReg.from_raw(31) catch {
+        assert_msg(false, "XReg.from_raw(31) should produce XZR")
+        return
+    }
+    assert(valid_zr == XZR)
+    assert(valid_zr != SP)
     match emitter.add_imm(X0, X1, 4096) {
         Ok(_) => assert_msg(false, "bad imm12"),
         Err(err) => assert(err == IsaError.InvalidOperand),

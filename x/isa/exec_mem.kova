@@ -495,12 +495,12 @@ fn raw_arena_free_pages(arena_ctrl: i64, start_page: i64, page_count: i64) -> vo
         ctrl_set_word(arena_ctrl, ARENA_PAGE_TABLE_WORD + start_page + index, 0)
         index += 1
     }
-    let allocated = ctrl_word(arena_ctrl, ARENA_ALLOC_PAGES_WORD)
+    let allocated = load_word_acquire(arena_ctrl, ARENA_ALLOC_PAGES_WORD)
     let count_u64 = builtin.lossy_to[u64](page_count)
     if allocated >= count_u64 {
-        ctrl_set_word(arena_ctrl, ARENA_ALLOC_PAGES_WORD, allocated - count_u64)
+        store_word_release(arena_ctrl, ARENA_ALLOC_PAGES_WORD, allocated - count_u64)
     } else {
-        ctrl_set_word(arena_ctrl, ARENA_ALLOC_PAGES_WORD, 0)
+        store_word_release(arena_ctrl, ARENA_ALLOC_PAGES_WORD, 0)
     }
     raw_arena_unlock(arena_ctrl)
 }
@@ -1027,8 +1027,8 @@ impl ExecArena {
             ctrl_set_word(self.ctrl, ARENA_PAGE_TABLE_WORD + start_page + mark, owner)
             mark += 1
         }
-        let allocated = ctrl_word(self.ctrl, ARENA_ALLOC_PAGES_WORD)
-        ctrl_set_word(self.ctrl, ARENA_ALLOC_PAGES_WORD, allocated + builtin.lossy_to[u64](slab_pages))
+        let allocated = load_word_acquire(self.ctrl, ARENA_ALLOC_PAGES_WORD)
+        store_word_release(self.ctrl, ARENA_ALLOC_PAGES_WORD, allocated + builtin.lossy_to[u64](slab_pages))
         raw_arena_unlock(self.ctrl)
 
         let mut word: i64 = 0
@@ -1087,7 +1087,7 @@ impl ExecArena {
     @no_suspend
     pub fn allocated_bytes(self) -> i64 {
         if self.ctrl == 0 { return 0 }
-        let pages = builtin.lossy_to[i64](ctrl_word(self.ctrl, ARENA_ALLOC_PAGES_WORD))
+        let pages = builtin.lossy_to[i64](load_word_acquire(self.ctrl, ARENA_ALLOC_PAGES_WORD))
         return pages * self.page_size()
     }
 
@@ -1106,6 +1106,11 @@ impl Drop for ExecArena {
     }
 }
 
+// Independent mapping constructors are intentionally unavailable on macOS
+// because Hardened Runtime limits each process to a single MAP_JIT region and
+// pure Kova 0.5.2 has no non-TLS process-global mutable variables. On macOS,
+// construct a shared `ExecArena` and call `arena.alloc_slab(capacity)`.
+@cfg(target_os: "linux")
 impl ExecSlab {
     pub fn new(capacity: i64) -> Result[ExecSlab, IsaError] {
         let arena = ExecArena.new(capacity)?
@@ -1115,7 +1120,21 @@ impl ExecSlab {
     pub fn with_default_capacity() -> Result[ExecSlab, IsaError] {
         return ExecSlab.new(DEFAULT_SLAB_CAPACITY)
     }
+}
 
+@cfg(target_os: "windows")
+impl ExecSlab {
+    pub fn new(capacity: i64) -> Result[ExecSlab, IsaError] {
+        let arena = ExecArena.new(capacity)?
+        return arena.alloc_slab(capacity)
+    }
+
+    pub fn with_default_capacity() -> Result[ExecSlab, IsaError] {
+        return ExecSlab.new(DEFAULT_SLAB_CAPACITY)
+    }
+}
+
+impl ExecSlab {
     pub fn reserve(mut self, byte_count: i64) -> Result[SlotReservation, IsaError] {
         if self.ctrl == 0 || byte_count <= 0 {
             return Err(IsaError.InvalidOperand)

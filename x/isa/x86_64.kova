@@ -473,11 +473,8 @@ impl X64Emitter {
         return 0
     }
 
-    fn require_bytes(self, count: i64) -> Result[void, IsaError] {
-        if self.buffer.remaining() < count {
-            return Err(IsaError.BufferLimit)
-        }
-        return Ok(void)
+    fn require_bytes(mut self, count: i64) -> Result[void, IsaError] {
+        return self.buffer.ensure_room(count)
     }
 
     pub fn mov_rr[R: X64Gpr](mut self, dst: R, src: R) -> Result[void, IsaError] {
@@ -591,6 +588,7 @@ impl X64Emitter {
         self.check_label(label)?
         let need: i64 = if has_two_byte_opcode { 6 } else { 5 }
         self.require_bytes(need)?
+        self.buffer.ensure_reloc_room(1)?
         let saved_bytes = self.buffer.len()
         let saved_relocs = self.buffer.relocation_count()
         if has_two_byte_opcode {
@@ -620,6 +618,7 @@ impl X64Emitter {
         self.check_label(label)?
         let is64 = dst.x64_is_64bit()
         self.require_bytes(X64Emitter.rex_len(is64, dst.x64_raw(), 0, 0, false) + 6)?
+        self.buffer.ensure_reloc_room(1)?
         let saved_bytes = self.buffer.len()
         let saved_relocs = self.buffer.relocation_count()
         self.emit_rex(is64, dst.x64_raw(), 0, 0, false) catch |err| {
@@ -651,6 +650,7 @@ impl X64Emitter {
         self.check_label(label)?
         let is64 = src.x64_is_64bit()
         self.require_bytes(X64Emitter.rex_len(is64, src.x64_raw(), 0, 0, false) + 6)?
+        self.buffer.ensure_reloc_room(1)?
         let saved_bytes = self.buffer.len()
         let saved_relocs = self.buffer.relocation_count()
         self.emit_rex(is64, src.x64_raw(), 0, 0, false) catch |err| {
@@ -681,6 +681,7 @@ impl X64Emitter {
         checked_gpr64(dst)?
         self.check_label(label)?
         self.require_bytes(7)?
+        self.buffer.ensure_reloc_room(1)?
         let saved_bytes = self.buffer.len()
         let saved_relocs = self.buffer.relocation_count()
         self.emit_rex(true, dst.raw, 0, 0, false) catch |err| {

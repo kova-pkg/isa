@@ -172,8 +172,11 @@ fn emit_local_call_helper_image() -> Result[CodeImage, IsaError] {
 fn emit_local_call_x64_sysv() -> Result[CodeImage, IsaError] {
     let mut emitter = X64Emitter.with_capacity(512)?
     let helper = emitter.new_label()
+    // Entry has RSP % 16 == 8; align to 16 bytes before call so helper enters with RSP % 16 == 8.
+    emitter.sub_imm(RSP, 8)?
     emitter.call_rel32(helper)?
     emitter.add_imm(RAX, 1)?
+    emitter.add_imm(RSP, 8)?
     emitter.ret()?
     emitter.bind_label(helper)?
     emitter.imul_imm(RAX, RDI, 3)?
@@ -357,8 +360,13 @@ fn assert_retire_reclaimed(outcome: RetireOutcome) -> void {
     }
 }
 
+fn make_default_slab() -> Result[ExecSlab, IsaError] {
+    let arena = ExecArena.new(65536)?
+    return arena.alloc_slab(65536)
+}
+
 fn make_detached_add_entry() -> Result[ExecEntry, IsaError] {
-    let mut slab = ExecSlab.with_default_capacity()?
+    let mut slab = make_default_slab()?
     let image = emit_add_image()?
     let published = slab.publish(image)?
     return slab.acquire(published)
@@ -366,8 +374,8 @@ fn make_detached_add_entry() -> Result[ExecEntry, IsaError] {
 
 @test("ExecSlab executes live native add(a, b)")
 fn test_exec_slab_live_add() -> void {
-    let mut slab = ExecSlab.with_default_capacity() catch {
-        assert_msg(false, "ExecSlab.with_default_capacity failed")
+    let mut slab = make_default_slab() catch {
+        assert_msg(false, "slab allocation failed")
         return
     }
     assert(!slab.is_poisoned())
@@ -398,7 +406,7 @@ fn test_exec_slab_live_add() -> void {
 
 @test("ExecSlab executes live native fib(n) loop with backward branch fixup")
 fn test_exec_slab_live_fib_loop() -> void {
-    let mut slab = ExecSlab.with_default_capacity() catch {
+    let mut slab = make_default_slab() catch {
         assert_msg(false, "ExecSlab allocation failed")
         return
     }
@@ -424,7 +432,7 @@ fn test_exec_slab_live_fib_loop() -> void {
 
 @test("ExecSlab executes live native local helper call and cross-publication call")
 fn test_exec_slab_live_calls() -> void {
-    let mut slab = ExecSlab.with_default_capacity() catch {
+    let mut slab = make_default_slab() catch {
         assert_msg(false, "ExecSlab allocation failed")
         return
     }
@@ -573,20 +581,24 @@ fn test_exec_arena_reclaims_slab_pages() -> void {
 
 @test("ExecSlab enforces bounded capacity and rejects invalid sizes")
 fn test_exec_slab_capacity_and_bounds() -> void {
-    match ExecSlab.new(0) {
+    match ExecArena.new(0) {
         Ok(_) => assert_msg(false, "capacity 0 must fail"),
         Err(err) => assert(is_invalid_operand(err)),
     }
-    match ExecSlab.new(-16) {
+    match ExecArena.new(-16) {
         Ok(_) => assert_msg(false, "negative capacity must fail"),
         Err(err) => assert(is_invalid_operand(err)),
     }
-    match ExecSlab.new(MAX_SLAB_CAPACITY + 1) {
+    match ExecArena.new(MAX_SLAB_CAPACITY + 1) {
         Ok(_) => assert_msg(false, "oversized capacity must fail"),
         Err(err) => assert(is_buffer_limit(err)),
     }
 
-    let mut one_page = ExecSlab.new(1) catch {
+    let one_page_arena = ExecArena.new(1) catch {
+        assert_msg(false, "one-page arena allocation failed")
+        return
+    }
+    let mut one_page = one_page_arena.alloc_slab(1) catch {
         assert_msg(false, "one-page slab allocation failed")
         return
     }
@@ -613,7 +625,11 @@ fn test_exec_slab_capacity_and_bounds() -> void {
 
 @test("ExecSlab defers retirement while pinned and bumps generation on reuse")
 fn test_exec_slab_deferred_retirement() -> void {
-    let mut slab = ExecSlab.new(1) catch {
+    let arena = ExecArena.new(1) catch {
+        assert_msg(false, "one-page arena allocation failed")
+        return
+    }
+    let mut slab = arena.alloc_slab(1) catch {
         assert_msg(false, "one-page slab allocation failed")
         return
     }
@@ -682,7 +698,11 @@ fn test_exec_slab_deferred_retirement() -> void {
 
 @test("ExecSlab reclaims unpinned slot immediately on retire")
 fn test_exec_slab_immediate_retirement() -> void {
-    let mut slab = ExecSlab.new(1) catch {
+    let arena = ExecArena.new(1) catch {
+        assert_msg(false, "one-page arena allocation failed")
+        return
+    }
+    let mut slab = arena.alloc_slab(1) catch {
         assert_msg(false, "one-page slab allocation failed")
         return
     }
@@ -715,7 +735,7 @@ fn test_exec_slab_drop_while_entry_pinned() -> void {
 
 @test("ExecSlab rejects placement-dependent Abs64 images finalized at wrong base")
 fn test_exec_slab_rejects_placement_dependent_wrong_base() -> void {
-    let mut slab = ExecSlab.with_default_capacity() catch {
+    let mut slab = make_default_slab() catch {
         assert_msg(false, "slab allocation failed")
         return
     }
@@ -756,7 +776,7 @@ fn test_exec_slab_rejects_placement_dependent_wrong_base() -> void {
 
 @test("ExecSlab validates reservations and relocatable images")
 fn test_exec_slab_reservation_validation() -> void {
-    let mut slab = ExecSlab.with_default_capacity() catch {
+    let mut slab = make_default_slab() catch {
         assert_msg(false, "slab allocation failed")
         return
     }
@@ -801,7 +821,7 @@ fn test_exec_slab_reservation_validation() -> void {
 
 @test("ExecSlab executes publish_buffer live")
 fn test_exec_slab_publish_buffer_live() -> void {
-    let mut slab = ExecSlab.with_default_capacity() catch {
+    let mut slab = make_default_slab() catch {
         assert_msg(false, "slab allocation failed")
         return
     }
@@ -823,7 +843,7 @@ fn test_exec_slab_publish_buffer_live() -> void {
 @cfg(target_arch: "aarch64")
 @test("ExecSlab executes live AArch64 adr literal load")
 fn test_exec_slab_adr_literal_aarch64() -> void {
-    let mut slab = ExecSlab.with_default_capacity() catch {
+    let mut slab = make_default_slab() catch {
         assert_msg(false, "slab allocation failed")
         return
     }

@@ -2,16 +2,26 @@
 
 package x.isa
 
-// Raw tag for SP/WSP keeps XReg/WReg 1-byte and distinct from XZR/WZR (31),
-// while preserving invalid-register rejection for raw == 32..158 and >= 160.
+// Private tag for SP/WSP keeps XReg/WReg 1-byte and distinct from XZR/WZR (31).
+// External callers cannot construct SP_RAW directly; validated constructors
+// `XReg.from_raw` / `WReg.from_raw` accept only 0..=31.
 const SP_RAW: u8 = 159
 
 @derive(PartialEq, Eq, BitwiseCopy)
 pub struct XReg {
-    pub raw: u8,
+    raw: u8,
 }
 
 impl XReg {
+    @no_alloc
+    @no_suspend
+    pub fn from_raw(raw: u8) -> Result[XReg, IsaError] {
+        if raw > 31 {
+            return Err(IsaError.InvalidOperand)
+        }
+        return Ok(XReg { raw: raw })
+    }
+
     @no_alloc
     @no_suspend
     pub fn code(self) -> u32 {
@@ -34,10 +44,19 @@ impl XReg {
 
 @derive(PartialEq, Eq, BitwiseCopy)
 pub struct WReg {
-    pub raw: u8,
+    raw: u8,
 }
 
 impl WReg {
+    @no_alloc
+    @no_suspend
+    pub fn from_raw(raw: u8) -> Result[WReg, IsaError] {
+        if raw > 31 {
+            return Err(IsaError.InvalidOperand)
+        }
+        return Ok(WReg { raw: raw })
+    }
+
     @no_alloc
     @no_suspend
     pub fn code(self) -> u32 {
@@ -814,9 +833,7 @@ impl A64Emitter {
         } else {
             if zero_chunks == 4 { 1 } else { 4 - zero_chunks }
         }
-        if self.buffer.remaining() < word_count * 4 {
-            return Err(IsaError.BufferLimit)
-        }
+        self.buffer.ensure_room(word_count * 4)?
         let saved_bytes = self.buffer.len()
         let saved_relocs = self.buffer.relocation_count()
         if use_movn {
@@ -1254,6 +1271,8 @@ impl A64Emitter {
         if label.buffer_id() != self.buffer.buffer_id() {
             return Err(IsaError.InvalidLabel)
         }
+        self.buffer.ensure_room(4)?
+        self.buffer.ensure_reloc_room(1)?
         let saved_bytes = self.buffer.len()
         let saved_relocs = self.buffer.relocation_count()
         self.emit_word(word) catch |err| {

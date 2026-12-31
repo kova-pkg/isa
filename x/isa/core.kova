@@ -419,6 +419,18 @@ impl CodeBuffer {
         return Ok(void)
     }
 
+    fn ensure_reloc_room(mut self, additional: i64) -> Result[void, IsaError] {
+        if additional < 0 {
+            return Err(IsaError.InvalidOperand)
+        }
+        if additional > 0 {
+            self.relocations.try_reserve(additional) catch {
+                return Err(IsaError.OutOfMemory)
+            }
+        }
+        return Ok(void)
+    }
+
     pub fn emit_u8(mut self, byte: u8) -> Result[void, IsaError] {
         self.ensure_room(1)?
         self.bytes.push(byte)
@@ -586,9 +598,8 @@ impl CodeBuffer {
             return Err(IsaError.InvalidAlignment)
         }
         let width = kind.size_bytes()
-        if self.remaining() < width {
-            return Err(IsaError.BufferLimit)
-        }
+        self.ensure_room(width)?
+        self.ensure_reloc_room(1)?
         let saved_bytes = self.bytes.len()
         let saved_relocs = self.relocations.len()
         self.emit_zeroes(width) catch |err| {

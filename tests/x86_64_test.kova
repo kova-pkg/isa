@@ -357,4 +357,17 @@ fn test_x64_r1_regressions() -> void {
     }
     assert_eq(tiny_img.len(), 0)
     assert_eq(tiny_img.relocation_count(), 0)
+
+    // 4. Crossing initial 256-byte Vec backing allocation reserves atomically before emitting.
+    let mut grow = X64Emitter.with_capacity(512) catch {
+        assert_msg(false, "grow emitter allocation")
+        return
+    }
+    let mut pad: i64 = 0
+    while pad < 255 {
+        assert(grow.nop().is_ok())
+        pad += 1
+    }
+    assert(grow.mov_ri64(RAX, 0).is_ok())
+    assert_eq(grow.len(), 260)
 }

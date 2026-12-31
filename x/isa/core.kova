@@ -1,0 +1,27 @@
+//! Core ISA contracts: targets, structured errors, bounded buffers, labels,
+//! relocations, and finalized code images.
+
+package x.isa
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum Target {
+    AArch64Darwin,
+    AArch64Linux,
+    X86_64Linux,
+    X86_64Windows,
+}
+
+@derive(PartialEq, Eq, BitwiseCopy)
+pub enum IsaError {
+    InvalidOperand,
+    UnsupportedFeature,
+    BufferLimit,
+    InvalidLabel,
+    UnresolvedLabel,
+    RelocationOverflow,
+    InvalidAlignment,
+    InvalidMetadata,
+    PermissionDenied,
+    UnsupportedPlatform,
+    OutOfMemory,
+}

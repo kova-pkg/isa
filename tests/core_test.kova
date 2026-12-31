@@ -1,0 +1,11 @@
+//! Core contract tests.
+
+package tests.core
+
+import x.isa.{IsaError, Target}
+
+@test("target and error contracts are available")
+fn test_core_contracts() -> void {
+    assert(Target.AArch64Darwin != Target.X86_64Linux)
+    assert(IsaError.BufferLimit != IsaError.UnresolvedLabel)
+}

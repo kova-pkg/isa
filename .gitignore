@@ -1,0 +1,6 @@
+build/
+.kova-cache/
+*.o
+*.a
+*.out
+.DS_Store
